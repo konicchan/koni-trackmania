@@ -1,4 +1,5 @@
 import { DEFAULT_TUNING, RoomPlayerInfo, SLOT_COLORS, VehicleTelemetry, VehicleTuning } from '../types';
+import { SharedGhostInfo } from '../net/SharedGhost';
 
 const TUNING_STORAGE_KEY = 'tm_stadium_tuning_v1';
 const COLOR_STORAGE_KEY = 'tm_stadium_car_color_v1';
@@ -14,6 +15,9 @@ export interface HudCallbacks {
   onRestartLap: () => void;
   onTuningChange: (tuning: VehicleTuning) => void;
   onShowLeaderboard: () => void;
+  onShareGhost: () => void;
+  onToggleSharedGhost: () => void;
+  onCloseSharedGhost: () => void;
 }
 
 export interface SpectateHudInfo {
@@ -45,11 +49,21 @@ export class HudManager {
 
   private readonly lapTimerEl = document.getElementById('lap-timer')!;
   private readonly cpBadgeEl = document.getElementById('cp-badge')!;
+  private readonly practiceBadgeEl = document.getElementById('practice-badge')!;
+  private readonly sharedGhostBanner = document.getElementById('shared-ghost-banner')!;
+  private readonly sharedGhostDot = document.getElementById('shared-ghost-dot')!;
+  private readonly sharedGhostText = document.getElementById('shared-ghost-text')!;
+  private readonly btnToggleSharedGhost = document.getElementById('btn-toggle-shared-ghost')!;
+  private readonly btnCloseSharedGhost = document.getElementById('btn-close-shared-ghost')!;
   private readonly splitToastEl = document.getElementById('split-toast')!;
   private readonly countdownEl = document.getElementById('countdown-banner')!;
   private readonly pbTimeEl = document.getElementById('pb-time')!;
+  private readonly btnShareGhost = document.getElementById('btn-share-ghost')!;
   private readonly camLabelEl = document.getElementById('cam-label')!;
   private readonly btnMute = document.getElementById('btn-mute')!;
+  private readonly btnHelp = document.getElementById('btn-help')!;
+  private readonly helpPanel = document.getElementById('help-panel')!;
+  private readonly btnHelpClose = document.getElementById('btn-help-close')!;
 
   private readonly netStatusEl = document.getElementById('net-status')!;
   private readonly playerNameInput = document.getElementById('player-name') as HTMLInputElement;
@@ -63,6 +77,9 @@ export class HudManager {
   private readonly finishModal = document.getElementById('finish-modal')!;
   private readonly finishTimeEl = document.getElementById('finish-personal-time')!;
   private readonly finishNewPbEl = document.getElementById('finish-new-pb')!;
+  private readonly finishPracticeNoteEl = document.getElementById('finish-practice-note')!;
+  private readonly finishGhostDeltaEl = document.getElementById('finish-ghost-delta')!;
+  private readonly btnFinishShareGhost = document.getElementById('btn-finish-share-ghost')!;
   private readonly rankTbody = document.getElementById('rank-tbody')!;
   private readonly btnFinishSync = document.getElementById('btn-finish-sync')!;
 
@@ -94,6 +111,7 @@ export class HudManager {
   private splitHideTimer: number | null = null;
   private isHostCache = false;
   private roomCodeCache: string | null = null;
+  private canShareGhostCache = false;
   private currentTuning: VehicleTuning = { ...DEFAULT_TUNING };
 
   constructor(callbacks: HudCallbacks) {
@@ -190,6 +208,26 @@ export class HudManager {
       callbacks.onShowLeaderboard();
     });
 
+    this.btnShareGhost.addEventListener('click', () => {
+      blurBtn(this.btnShareGhost);
+      callbacks.onShareGhost();
+    });
+
+    this.btnFinishShareGhost.addEventListener('click', () => {
+      blurBtn(this.btnFinishShareGhost);
+      callbacks.onShareGhost();
+    });
+
+    this.btnToggleSharedGhost.addEventListener('click', () => {
+      blurBtn(this.btnToggleSharedGhost);
+      callbacks.onToggleSharedGhost();
+    });
+
+    this.btnCloseSharedGhost.addEventListener('click', () => {
+      blurBtn(this.btnCloseSharedGhost);
+      callbacks.onCloseSharedGhost();
+    });
+
     this.btnMute.addEventListener('click', () => {
       blurBtn(this.btnMute);
       const muted = callbacks.onToggleMute();
@@ -246,10 +284,28 @@ export class HudManager {
       this.setSelectedColor(SLOT_COLORS[0]);
     }
 
-    // Tuning Panel toggle & real-time sliders
+    // Tuning & Help Panel toggles (mutually exclusive so top-right stays clean)
     this.btnTuning.addEventListener('click', () => {
       blurBtn(this.btnTuning);
-      this.tuningPanel.classList.toggle('hidden');
+      const willOpen = this.tuningPanel.classList.contains('hidden');
+      this.tuningPanel.classList.toggle('hidden', !willOpen);
+      if (willOpen) {
+        this.helpPanel.classList.add('hidden');
+      }
+    });
+
+    this.btnHelp.addEventListener('click', () => {
+      blurBtn(this.btnHelp);
+      const willOpen = this.helpPanel.classList.contains('hidden');
+      this.helpPanel.classList.toggle('hidden', !willOpen);
+      if (willOpen) {
+        this.tuningPanel.classList.add('hidden');
+      }
+    });
+
+    this.btnHelpClose.addEventListener('click', () => {
+      blurBtn(this.btnHelpClose);
+      this.helpPanel.classList.add('hidden');
     });
 
     const loadSavedTuning = (): VehicleTuning => {
@@ -328,6 +384,27 @@ export class HudManager {
     this.inputRoomCode.value = code;
   }
 
+  public getLocalPlayerName(): string {
+    return this.playerNameInput.value.trim().slice(0, 12) || 'Racer';
+  }
+
+  public setCanShareGhost(canShare: boolean): void {
+    this.canShareGhostCache = canShare;
+    this.btnShareGhost.classList.toggle('hidden', !canShare);
+    this.btnFinishShareGhost.classList.toggle('hidden', !canShare);
+  }
+
+  public setSharedGhostBanner(info: SharedGhostInfo | null): void {
+    if (!info) {
+      this.sharedGhostBanner.classList.add('hidden');
+      return;
+    }
+    this.sharedGhostDot.style.background = info.color;
+    this.sharedGhostText.textContent = `👻 幽灵: ${info.name} (${formatTimeMs(info.totalTimeMs)})`;
+    this.btnToggleSharedGhost.textContent = info.visible ? '隐藏' : '显示';
+    this.sharedGhostBanner.classList.remove('hidden');
+  }
+
   public getSelectedColor(): string {
     return this.colorCustomInput.value.toUpperCase();
   }
@@ -379,11 +456,44 @@ export class HudManager {
     this.spectateSpeed.textContent = `${Math.round(info.speedKmh)} KM/H`;
   }
 
+  public setPracticeMode(active: boolean): void {
+    this.practiceBadgeEl.classList.toggle('hidden', !active);
+  }
+
+  public showPracticeToast(message: string, tone: 'save' | 'load' | 'teleport' | 'warn'): void {
+    if (this.splitHideTimer !== null) {
+      window.clearTimeout(this.splitHideTimer);
+    }
+    this.splitToastEl.classList.remove(
+      'hidden',
+      'faster',
+      'slower',
+      'neutral',
+      'practice-save',
+      'practice-load',
+      'practice-warn'
+    );
+    const cls = tone === 'save' ? 'practice-save' : tone === 'warn' ? 'practice-warn' : 'practice-load';
+    this.splitToastEl.classList.add(cls);
+    this.splitToastEl.textContent = message;
+    this.splitHideTimer = window.setTimeout(() => {
+      this.splitToastEl.classList.add('hidden');
+    }, tone === 'warn' ? 2400 : 1800);
+  }
+
   public showFinishBannerToast(timeMs: number, isNewPb: boolean): void {
     if (this.splitHideTimer !== null) {
       window.clearTimeout(this.splitHideTimer);
     }
-    this.splitToastEl.classList.remove('hidden', 'faster', 'slower', 'neutral');
+    this.splitToastEl.classList.remove(
+      'hidden',
+      'faster',
+      'slower',
+      'neutral',
+      'practice-save',
+      'practice-load',
+      'practice-warn'
+    );
     this.splitToastEl.classList.add('faster');
     this.splitToastEl.textContent = `FINISH ${formatTimeMs(timeMs)}${isNewPb ? ' · NEW PB!' : ''} — 自动观战队友`;
     this.splitHideTimer = window.setTimeout(() => {
@@ -395,7 +505,15 @@ export class HudManager {
     if (this.splitHideTimer !== null) {
       window.clearTimeout(this.splitHideTimer);
     }
-    this.splitToastEl.classList.remove('hidden', 'faster', 'slower', 'neutral');
+    this.splitToastEl.classList.remove(
+      'hidden',
+      'faster',
+      'slower',
+      'neutral',
+      'practice-save',
+      'practice-load',
+      'practice-warn'
+    );
 
     if (deltaMs === null) {
       this.splitToastEl.textContent = `${cpLabel} CHECKPOINT`;
@@ -416,7 +534,15 @@ export class HudManager {
     if (this.splitHideTimer !== null) {
       window.clearTimeout(this.splitHideTimer);
     }
-    this.splitToastEl.classList.remove('hidden', 'faster', 'slower', 'neutral');
+    this.splitToastEl.classList.remove(
+      'hidden',
+      'faster',
+      'slower',
+      'neutral',
+      'practice-save',
+      'practice-load',
+      'practice-warn'
+    );
     this.splitToastEl.classList.add('slower');
     this.splitToastEl.textContent = msg;
     this.splitHideTimer = window.setTimeout(() => {
@@ -429,7 +555,7 @@ export class HudManager {
   }
 
   public setCameraLabel(mode: 'chase' | 'bumper'): void {
-    this.camLabelEl.textContent = mode === 'chase' ? '追尾 (C)' : '车头 (C)';
+    this.camLabelEl.textContent = mode === 'chase' ? '跟车' : '车头';
   }
 
   public setCountdown(text: string | null): void {
@@ -491,9 +617,29 @@ export class HudManager {
     }
   }
 
-  public showFinishModal(personalTimeMs: number, isNewPb: boolean, players: RoomPlayerInfo[]): void {
+  public showFinishModal(
+    personalTimeMs: number,
+    isNewPb: boolean,
+    players: RoomPlayerInfo[],
+    isPracticeRun = false,
+    sharedGhostCompare: { name: string; deltaMs: number } | null = null
+  ): void {
     this.finishTimeEl.textContent = formatTimeMs(personalTimeMs);
-    this.finishNewPbEl.classList.toggle('hidden', !isNewPb);
+    this.finishNewPbEl.classList.toggle('hidden', !isNewPb || isPracticeRun);
+    this.finishPracticeNoteEl.classList.toggle('hidden', !isPracticeRun);
+    this.btnFinishShareGhost.classList.toggle('hidden', !this.canShareGhostCache);
+    if (sharedGhostCompare) {
+      const sec = sharedGhostCompare.deltaMs / 1000;
+      const faster = sec <= 0;
+      const sign = sec > 0 ? '+' : '';
+      this.finishGhostDeltaEl.textContent = faster
+        ? `👻 快于 ${sharedGhostCompare.name} (${sign}${sec.toFixed(3)}s)`
+        : `👻 慢于 ${sharedGhostCompare.name} (${sign}${sec.toFixed(3)}s)`;
+      this.finishGhostDeltaEl.classList.remove('hidden', 'faster', 'slower');
+      this.finishGhostDeltaEl.classList.add(faster ? 'faster' : 'slower');
+    } else {
+      this.finishGhostDeltaEl.classList.add('hidden');
+    }
     this.btnFinishSync.classList.toggle('hidden', !(this.isHostCache && this.roomCodeCache));
     this.updateLeaderboard(players);
     this.finishModal.classList.remove('hidden');

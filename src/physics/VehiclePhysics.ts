@@ -6,6 +6,24 @@ export const FIXED_DT = 1 / 120;
 
 export type VehicleLockMode = 'none' | 'countdown_freeze' | 'finish_park';
 
+export interface VehiclePhysicsSnapshot {
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  velocity: THREE.Vector3;
+  angularVelocity: THREE.Vector3;
+  prevCompressions: [number, number, number, number];
+  wheelHitPositions: (THREE.Vector3 | null)[];
+  wheelHitNormals: (THREE.Vector3 | null)[];
+  steerAngle: number;
+  driftBlend: number;
+  boostTimer: number;
+  currentGear: number | 'R';
+  prevGear: number | 'R';
+  shiftDipTimer: number;
+  rpm: number;
+  lastTelemetry: VehicleTelemetry;
+}
+
 interface WheelMount {
   localPos: THREE.Vector3;
   isFront: boolean;
@@ -190,6 +208,93 @@ export class VehiclePhysics {
     this.boostTimer = 0;
     this.prevPosition.copy(this.position);
     this.prevQuaternion.copy(this.quaternion);
+  }
+
+  /**
+   * Captures a deep-cloned full physics snapshot for Practice Mode Quicksave (G).
+   */
+  public captureState(): VehiclePhysicsSnapshot {
+    const cloneNullableVecs = (arr: (THREE.Vector3 | null)[]): (THREE.Vector3 | null)[] =>
+      arr.map((v) => (v ? v.clone() : null));
+
+    return {
+      position: this.position.clone(),
+      quaternion: this.quaternion.clone(),
+      velocity: this.velocity.clone(),
+      angularVelocity: this.angularVelocity.clone(),
+      prevCompressions: [
+        this.prevCompressions[0],
+        this.prevCompressions[1],
+        this.prevCompressions[2],
+        this.prevCompressions[3],
+      ],
+      wheelHitPositions: cloneNullableVecs(this.wheelHitPositions),
+      wheelHitNormals: cloneNullableVecs(this.wheelHitNormals),
+      steerAngle: this.steerAngle,
+      driftBlend: this.driftBlend,
+      boostTimer: this.boostTimer,
+      currentGear: this.currentGear,
+      prevGear: this.prevGear,
+      shiftDipTimer: this.shiftDipTimer,
+      rpm: this.rpm,
+      lastTelemetry: {
+        ...this.lastTelemetry,
+        wheelCompressions: [
+          this.lastTelemetry.wheelCompressions[0],
+          this.lastTelemetry.wheelCompressions[1],
+          this.lastTelemetry.wheelCompressions[2],
+          this.lastTelemetry.wheelCompressions[3],
+        ],
+        wheelHitPositions: cloneNullableVecs(this.lastTelemetry.wheelHitPositions),
+        wheelHitNormals: cloneNullableVecs(this.lastTelemetry.wheelHitNormals),
+      },
+    };
+  }
+
+  /**
+   * Restores an exact physics snapshot for Practice Mode Quickload (F) without altering tuning or other settings.
+   */
+  public restoreState(state: VehiclePhysicsSnapshot): void {
+    const cloneNullableVecs = (arr: (THREE.Vector3 | null)[]): (THREE.Vector3 | null)[] =>
+      arr.map((v) => (v ? v.clone() : null));
+
+    this.position.copy(state.position);
+    this.quaternion.copy(state.quaternion).normalize();
+    this.velocity.copy(state.velocity);
+    this.angularVelocity.copy(state.angularVelocity);
+
+    // Sync previous transform so render interpolation snaps cleanly without ghost streaks
+    this.prevPosition.copy(this.position);
+    this.prevQuaternion.copy(this.quaternion);
+
+    this.forceAccum.set(0, 0, 0);
+    this.torqueAccum.set(0, 0, 0);
+
+    for (let i = 0; i < 4; i++) {
+      this.prevCompressions[i] = state.prevCompressions[i];
+      this.wheelHitPositions[i] = state.wheelHitPositions[i] ? state.wheelHitPositions[i]!.clone() : null;
+      this.wheelHitNormals[i] = state.wheelHitNormals[i] ? state.wheelHitNormals[i]!.clone() : null;
+    }
+
+    this.steerAngle = state.steerAngle;
+    this.driftBlend = state.driftBlend;
+    this.boostTimer = state.boostTimer;
+    this.currentGear = state.currentGear;
+    this.prevGear = state.prevGear;
+    this.shiftDipTimer = state.shiftDipTimer;
+    this.rpm = state.rpm;
+
+    this.lastTelemetry = {
+      ...state.lastTelemetry,
+      wheelCompressions: [
+        state.lastTelemetry.wheelCompressions[0],
+        state.lastTelemetry.wheelCompressions[1],
+        state.lastTelemetry.wheelCompressions[2],
+        state.lastTelemetry.wheelCompressions[3],
+      ],
+      wheelHitPositions: cloneNullableVecs(state.lastTelemetry.wheelHitPositions),
+      wheelHitNormals: cloneNullableVecs(state.lastTelemetry.wheelHitNormals),
+    };
   }
 
   public snapshotPrevious(): void {

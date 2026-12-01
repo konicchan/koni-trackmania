@@ -180,6 +180,11 @@ export class EffectsManager {
     this.rightSkid.clear();
   }
 
+  public breakSkids(): void {
+    this.leftSkid.breakStrip();
+    this.rightSkid.breakStrip();
+  }
+
   public update(
     dt: number,
     carQuat: THREE.Quaternion,

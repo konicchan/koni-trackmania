@@ -198,4 +198,26 @@ export class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.4);
   }
+
+  public playPracticeCue(type: 'save' | 'load' | 'teleport'): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const freqs =
+      type === 'save' ? [659.25, 880] : type === 'load' ? [783.99, 587.33] : [523.25, 783.99];
+
+    freqs.forEach((f, idx) => {
+      const osc = this.ctx!.createOscillator();
+      const gain = this.ctx!.createGain();
+      osc.type = 'sine';
+      const t0 = now + idx * 0.055;
+      osc.frequency.setValueAtTime(f, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.16, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.14);
+      osc.connect(gain);
+      gain.connect(this.masterGain!);
+      osc.start(t0);
+      osc.stop(t0 + 0.16);
+    });
+  }
 }

@@ -1,0 +1,136 @@
+import * as THREE from 'three';
+import { CarMesh } from '../scene/CarMesh';
+import { formatTimeMs } from '../ui/HudManager';
+import { SharedGhostPayload } from './GhostShareCodec';
+
+const FLOATS_PER_FRAME = 7;
+
+export interface SharedGhostInfo {
+  name: string;
+  color: string;
+  totalTimeMs: number;
+  visible: boolean;
+}
+
+/**
+ * Independent ghost rival loaded from a `#ghost=...` share link.
+ * Never overwrites or touches the local player's PB or golden PB Ghost.
+ */
+export class SharedGhostPlayer {
+  public readonly carMesh: CarMesh;
+  private readonly nameplateEl: HTMLDivElement;
+  private readonly labelEl: HTMLSpanElement;
+
+  private payload: SharedGhostPayload | null = null;
+  private frameCount = 0;
+  private enabled = true;
+
+  private readonly posA = new THREE.Vector3();
+  private readonly posB = new THREE.Vector3();
+  private readonly interpPos = new THREE.Vector3();
+  private readonly quatA = new THREE.Quaternion();
+  private readonly quatB = new THREE.Quaternion();
+  private readonly interpQuat = new THREE.Quaternion();
+  private readonly anchor = new THREE.Vector3();
+
+  constructor(scene: THREE.Scene, nameplateRoot: HTMLElement) {
+    this.carMesh = new CarMesh({ color: '#00F5D4', isGhost: true, isPbGhost: false });
+    this.carMesh.group.visible = false;
+    scene.add(this.carMesh.group);
+
+    this.nameplateEl = document.createElement('div');
+    this.nameplateEl.className = 'ghost-nameplate shared-ghost';
+    this.nameplateEl.style.display = 'none';
+
+    this.labelEl = document.createElement('span');
+    this.labelEl.className = 'ghost-name';
+    this.nameplateEl.appendChild(this.labelEl);
+    nameplateRoot.appendChild(this.nameplateEl);
+  }
+
+  public load(payload: SharedGhostPayload): void {
+    this.payload = payload;
+    this.frameCount = Math.floor(payload.frames.length / FLOATS_PER_FRAME);
+    this.enabled = true;
+    this.carMesh.setAccentColor(payload.color);
+    this.nameplateEl.style.borderColor = payload.color;
+    this.labelEl.textContent = `👻 ${payload.name} // ${formatTimeMs(payload.totalTimeMs)}`;
+  }
+
+  public clear(): void {
+    this.payload = null;
+    this.frameCount = 0;
+    this.carMesh.group.visible = false;
+    this.nameplateEl.style.display = 'none';
+  }
+
+  public hasGhost(): boolean {
+    return this.payload !== null && this.frameCount >= 2;
+  }
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  public setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled) {
+      this.carMesh.group.visible = false;
+      this.nameplateEl.style.display = 'none';
+    }
+  }
+
+  public getInfo(): SharedGhostInfo | null {
+    if (!this.payload || this.frameCount < 2) return null;
+    return {
+      name: this.payload.name,
+      color: this.payload.color,
+      totalTimeMs: this.payload.totalTimeMs,
+      visible: this.enabled,
+    };
+  }
+
+  public update(dt: number, renderLapTimeMs: number, camera: THREE.PerspectiveCamera, active: boolean): void {
+    if (!active || !this.enabled || !this.payload || this.frameCount < 2) {
+      this.carMesh.group.visible = false;
+      this.nameplateEl.style.display = 'none';
+      return;
+    }
+
+    const f = this.payload.frames;
+    const sampleHz = this.payload.sampleHz;
+    const frameFloat = Math.max(0, (renderLapTimeMs / 1000) * sampleHz);
+    const idx0 = Math.min(this.frameCount - 1, Math.floor(frameFloat));
+    const idx1 = Math.min(this.frameCount - 1, idx0 + 1);
+    const frac = idx0 === idx1 ? 0 : frameFloat - idx0;
+
+    const o0 = idx0 * FLOATS_PER_FRAME;
+    const o1 = idx1 * FLOATS_PER_FRAME;
+
+    this.posA.set(f[o0], f[o0 + 1], f[o0 + 2]);
+    this.posB.set(f[o1], f[o1 + 1], f[o1 + 2]);
+    this.interpPos.lerpVectors(this.posA, this.posB, frac);
+
+    this.quatA.set(f[o0 + 3], f[o0 + 4], f[o0 + 5], f[o0 + 6]).normalize();
+    this.quatB.set(f[o1 + 3], f[o1 + 4], f[o1 + 5], f[o1 + 6]).normalize();
+    this.interpQuat.slerpQuaternions(this.quatA, this.quatB, frac);
+
+    this.carMesh.group.visible = true;
+    this.carMesh.group.position.copy(this.interpPos);
+    this.carMesh.group.quaternion.copy(this.interpQuat);
+
+    const estSpeed = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * sampleHz;
+    this.carMesh.updateVisuals(dt, estSpeed, 0, [0.22, 0.22, 0.22, 0.22], false, estSpeed > 78);
+
+    this.anchor.copy(this.interpPos).add(new THREE.Vector3(0, 1.95, 0));
+    this.anchor.project(camera);
+    if (this.anchor.z > 1 || this.anchor.z < -1) {
+      this.nameplateEl.style.display = 'none';
+      return;
+    }
+    const sx = (this.anchor.x * 0.5 + 0.5) * window.innerWidth;
+    const sy = (-this.anchor.y * 0.5 + 0.5) * window.innerHeight;
+    this.nameplateEl.style.display = 'flex';
+    this.nameplateEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+  }
+}

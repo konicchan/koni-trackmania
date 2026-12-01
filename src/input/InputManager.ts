@@ -5,6 +5,9 @@ export interface InputCallbacks {
   onRestartLap: () => void;
   onToggleCamera: () => void;
   onCycleSpectate: () => void;
+  onQuickSave: () => void;
+  onQuickLoad: () => void;
+  onTeleportCheckpoint: (cpNumber: number) => void;
   onFirstInteraction: () => void;
 }
 
@@ -59,7 +62,7 @@ export class InputManager {
       e.preventDefault();
     }
 
-    if (!e.repeat) {
+    if (!e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (code === 'Tab') {
         this.callbacks.onCycleSpectate();
         return;
@@ -74,6 +77,18 @@ export class InputManager {
       }
       if (code === 'KeyC') {
         this.callbacks.onToggleCamera();
+        return;
+      }
+      if (code === 'KeyG') {
+        this.callbacks.onQuickSave();
+        return;
+      }
+      if (code === 'KeyF') {
+        this.callbacks.onQuickLoad();
+        return;
+      }
+      if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4') {
+        this.callbacks.onTeleportCheckpoint(Number(code.charAt(5)));
         return;
       }
     }

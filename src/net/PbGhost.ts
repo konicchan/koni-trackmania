@@ -142,6 +142,15 @@ export class PbGhostPlayer {
     return this.totalTimeMs;
   }
 
+  public getRawRecording(): { frames: Float32Array; sampleHz: number; totalTimeMs: number } | null {
+    if (!this.frames || this.frameCount < 2 || this.totalTimeMs === null) return null;
+    return {
+      frames: this.frames,
+      sampleHz: this.sampleHz,
+      totalTimeMs: this.totalTimeMs,
+    };
+  }
+
   public update(dt: number, lapTimeMs: number, camera: THREE.PerspectiveCamera, visible: boolean): void {
     if (!visible || !this.frames || this.frameCount < 2) {
       this.carMesh.group.visible = false;
@@ -162,8 +171,8 @@ export class PbGhostPlayer {
     this.posB.set(f[o1], f[o1 + 1], f[o1 + 2]);
     this.interpPos.lerpVectors(this.posA, this.posB, frac);
 
-    this.quatA.set(f[o0 + 3], f[o0 + 4], f[o0 + 5], f[o0 + 6]);
-    this.quatB.set(f[o1 + 3], f[o1 + 4], f[o1 + 5], f[o1 + 6]);
+    this.quatA.set(f[o0 + 3], f[o0 + 4], f[o0 + 5], f[o0 + 6]).normalize();
+    this.quatB.set(f[o1 + 3], f[o1 + 4], f[o1 + 5], f[o1 + 6]).normalize();
     this.interpQuat.slerpQuaternions(this.quatA, this.quatB, frac);
 
     this.carMesh.group.visible = true;

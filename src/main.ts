@@ -4,16 +4,19 @@ import { InputManager } from './input/InputManager';
 import { StadiumTrack } from './track/StadiumTrack';
 import { buildTrackVisuals } from './track/TrackMeshBuilder';
 import { TrackCollider } from './physics/TrackCollider';
-import { FIXED_DT, VehicleLockMode, VehiclePhysics } from './physics/VehiclePhysics';
+import { FIXED_DT, VehicleLockMode, VehiclePhysics, VehiclePhysicsSnapshot } from './physics/VehiclePhysics';
 import { StadiumEnvironment } from './scene/StadiumEnvironment';
 import { CarMesh } from './scene/CarMesh';
 import { CameraController } from './scene/CameraController';
 import { EffectsManager } from './scene/EffectsManager';
+import { PracticeMarker } from './scene/PracticeMarker';
 import { SoundEngine } from './audio/SoundEngine';
 import { NetworkManager } from './net/NetworkManager';
 import { RemoteGhost } from './net/RemoteGhost';
 import { PbGhostPlayer, PbGhostRecorder } from './net/PbGhost';
-import { HudManager } from './ui/HudManager';
+import { SharedGhostPlayer } from './net/SharedGhost';
+import { decodeSharedGhost, encodeSharedGhost } from './net/GhostShareCodec';
+import { formatTimeMs, HudManager } from './ui/HudManager';
 import {
   RoomPlayerInfo,
   SLOT_COLORS,
@@ -24,6 +27,17 @@ import {
 
 const PB_TIME_KEY = 'tm_stadium_pb_ms';
 const PB_SPLITS_KEY = 'tm_stadium_pb_splits';
+
+interface PracticeSnapshot {
+  physics: VehiclePhysicsSnapshot;
+  activeCpIndex: number;
+  lapTimeMs: number;
+  timerRunning: boolean;
+  currentSplits: number[];
+  lastHintSampleIdx: number;
+  currentProgress: number;
+  wasBoosting: boolean;
+}
 
 class GameApp {
   private readonly renderer: THREE.WebGLRenderer;
@@ -37,6 +51,7 @@ class GameApp {
   private readonly carMesh: CarMesh;
   private readonly camController: CameraController;
   private readonly effects: EffectsManager;
+  private readonly practiceMarker: PracticeMarker;
   private readonly sound: SoundEngine;
   private readonly hud: HudManager;
   private readonly network: NetworkManager;
@@ -46,10 +61,12 @@ class GameApp {
   private readonly ghosts = new Map<string, RemoteGhost>();
   private readonly pbRecorder = new PbGhostRecorder();
   private readonly pbGhost: PbGhostPlayer;
+  private readonly sharedGhost: SharedGhostPlayer;
   private localColor: string = SLOT_COLORS[0];
 
   // Race state
   private lapTimeMs = 0;
+  private prevLapTimeMs = 0;
   private timerRunning = false;
   private finished = false;
   private lastFinishIsNewPb = false;
@@ -59,6 +76,10 @@ class GameApp {
   private currentSplits: number[] = [];
   private pbTimeMs: number | null = null;
   private pbSplits: number[] = [];
+
+  // Practice Mode state (Quicksave/Quickload & PB pollution protection)
+  private savedPracticeState: PracticeSnapshot | null = null;
+  private isPracticeRun = false;
 
   // Spectator state (auto-activated on finish when teammates are still racing)
   private spectateTargetId: string | null = null;
@@ -118,11 +139,13 @@ class GameApp {
     this.scene.add(this.carMesh.group);
 
     this.pbGhost = new PbGhostPlayer(this.scene, this.nameplateRoot);
+    this.sharedGhost = new SharedGhostPlayer(this.scene, this.nameplateRoot);
 
     this.camController = new CameraController();
     const speedCanvas = document.getElementById('speedlines') as HTMLCanvasElement;
     this.effects = new EffectsManager(this.scene, this.carMesh.group, speedCanvas);
     this.effects.setTrailColor(SLOT_COLORS[0]);
+    this.practiceMarker = new PracticeMarker(this.scene);
     this.sound = new SoundEngine();
 
     // HUD & Networking
@@ -130,6 +153,9 @@ class GameApp {
       onStatusChange: (status, connected) => this.hud.setNetworkStatus(status, connected),
       onRosterChange: (players, localId, isHost, roomCode) => {
         this.hud.updateRoster(players, localId, isHost, roomCode);
+        if (roomCode !== null) {
+          this.handleEnterMultiplayerRoom();
+        }
         this.syncGhostInstances(players, localId);
         // Sync local car livery & trail to assigned/chosen color
         const me = players.find((p) => p.id === localId);
@@ -157,8 +183,14 @@ class GameApp {
     });
 
     this.hud = new HudManager({
-      onCreateRoom: () => this.network.createRoom(),
-      onJoinRoom: (code) => this.network.joinRoom(code),
+      onCreateRoom: () => {
+        this.handleEnterMultiplayerRoom();
+        this.network.createRoom();
+      },
+      onJoinRoom: (code) => {
+        this.handleEnterMultiplayerRoom();
+        this.network.joinRoom(code);
+      },
       onLeaveRoom: () => {
         this.network.leaveRoom();
         const url = new URL(window.location.href);
@@ -180,11 +212,23 @@ class GameApp {
       onTuningChange: (tuning) => this.physics.setTuning(tuning),
       onShowLeaderboard: () => {
         if (this.finished) {
-          this.hud.showFinishModal(this.lapTimeMs, this.lastFinishIsNewPb, this.network.getPlayers());
+          this.hud.showFinishModal(
+            this.lapTimeMs,
+            this.lastFinishIsNewPb,
+            this.network.getPlayers(),
+            this.isPracticeRun,
+            this.getSharedGhostCompare()
+          );
         }
       },
+      onShareGhost: () => {
+        void this.shareLocalPbGhost();
+      },
+      onToggleSharedGhost: () => this.toggleSharedGhost(),
+      onCloseSharedGhost: () => this.closeSharedGhost(),
     });
     this.hud.setPersonalBest(this.pbTimeMs);
+    this.hud.setCanShareGhost(this.pbGhost.hasRecording());
     this.hud.setCameraLabel(this.camController.mode);
 
     // Apply persisted car color once both HUD and NetworkManager are constructed
@@ -194,7 +238,7 @@ class GameApp {
     this.effects.setTrailColor(initialColor);
     this.network.setLocalColor(initialColor);
 
-    // Input Bindings (including Tab for cycling spectated teammates)
+    // Input Bindings (including Tab spectate & G/F/1-4 Practice Mode shortcuts)
     this.input = new InputManager({
       onResetCheckpoint: () => this.resetToCheckpoint(),
       onRestartLap: () => this.restartLap(),
@@ -203,14 +247,19 @@ class GameApp {
         this.hud.setCameraLabel(mode);
       },
       onCycleSpectate: () => this.cycleSpectateTarget(),
+      onQuickSave: () => this.quickSaveState(),
+      onQuickLoad: () => this.quickLoadState(),
+      onTeleportCheckpoint: (cpNumber) => this.teleportToCheckpoint(cpNumber),
       onFirstInteraction: () => this.sound.unlock(),
     });
 
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('hashchange', this.handleHashChange);
 
     // Spawn at Start Gantry (or optional test spawn via ?spawn=jump|bank|finish_approach)
     this.restartLap();
     this.applyOptionalSpawnParam();
+    void this.loadSharedGhostFromHash();
 
     // Auto-join room when opened via invite link (?room=XXXX)
     const rawRoom = new URLSearchParams(window.location.search).get('room');
@@ -218,6 +267,7 @@ class GameApp {
       const cleanRoom = rawRoom.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (cleanRoom.length === 4) {
         this.hud.setRoomCodeInput(cleanRoom);
+        this.handleEnterMultiplayerRoom();
         this.network.joinRoom(cleanRoom);
       }
     }
@@ -241,6 +291,11 @@ class GameApp {
           roomCode: this.network.getRoomCode(),
           peerCount: this.network.getPeerCount(),
           hasPbGhost: this.pbGhost.hasRecording(),
+          pbGhostVisible: this.pbGhost.carMesh.group.visible,
+          hasSharedGhost: this.sharedGhost.hasGhost(),
+          isPracticeRun: this.isPracticeRun,
+          hasSavedState: this.savedPracticeState !== null,
+          practiceMarkerVisible: this.practiceMarker.isVisible(),
           spectateTargetId: this.spectateTargetId,
           tuning: this.physics.getTuning(),
           trackLength: Math.round(this.track.totalLength),
@@ -257,6 +312,111 @@ class GameApp {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.effects.resize();
   };
+
+  private handleHashChange = (): void => {
+    void this.loadSharedGhostFromHash();
+  };
+
+  private getSharedGhostCompare(): { name: string; deltaMs: number } | null {
+    const info = this.sharedGhost.getInfo();
+    if (!info) return null;
+    return {
+      name: info.name,
+      deltaMs: this.lapTimeMs - info.totalTimeMs,
+    };
+  }
+
+  private async copyTextToClipboard(text: string): Promise<boolean> {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // fallback below
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  public async shareLocalPbGhost(): Promise<void> {
+    const raw = this.pbGhost.getRawRecording();
+    if (!raw) {
+      this.hud.showPracticeToast('请先完成一圈正式成绩以生成 PB Ghost', 'warn');
+      return;
+    }
+
+    const token = await encodeSharedGhost({
+      name: this.hud.getLocalPlayerName(),
+      color: this.localColor,
+      totalTimeMs: raw.totalTimeMs,
+      sourceHz: raw.sampleHz,
+      frames: raw.frames,
+    });
+    if (!token) {
+      this.hud.showErrorToast('Ghost 编码失败，请重试');
+      return;
+    }
+
+    const shareUrl = `${window.location.origin}${window.location.pathname}#ghost=${token}`;
+    const btnShare = document.getElementById('btn-share-ghost');
+    if (btnShare) {
+      btnShare.dataset.lastSharedGhostUrl = shareUrl;
+    }
+
+    const copied = await this.copyTextToClipboard(shareUrl);
+    const sizeKb = (shareUrl.length / 1024).toFixed(1);
+    if (copied) {
+      this.hud.showPracticeToast(`已复制 Ghost 分享链接 (${sizeKb} KB)`, 'save');
+    } else {
+      window.location.hash = `ghost=${token}`;
+      this.hud.showPracticeToast(`已生成 Ghost 链接至地址栏 (${sizeKb} KB)`, 'save');
+    }
+    this.sound.playPracticeCue('save');
+  }
+
+  private async loadSharedGhostFromHash(): Promise<void> {
+    const hash = window.location.hash || '';
+    if (!hash.startsWith('#ghost=')) return;
+    const token = hash.slice('#ghost='.length).trim();
+    if (!token) return;
+
+    const payload = await decodeSharedGhost(token);
+    if (!payload) {
+      this.hud.showErrorToast('Ghost 分享链接无效或已损坏');
+      return;
+    }
+
+    this.sharedGhost.load(payload);
+    this.hud.setSharedGhostBanner(this.sharedGhost.getInfo());
+    this.hud.showPracticeToast(`已加载幽灵: ${payload.name} (${formatTimeMs(payload.totalTimeMs)})`, 'load');
+  }
+
+  private toggleSharedGhost(): void {
+    if (!this.sharedGhost.hasGhost()) return;
+    this.sharedGhost.setEnabled(!this.sharedGhost.isEnabled());
+    this.hud.setSharedGhostBanner(this.sharedGhost.getInfo());
+  }
+
+  private closeSharedGhost(): void {
+    this.sharedGhost.clear();
+    this.hud.setSharedGhostBanner(null);
+    if (window.location.hash.startsWith('#ghost=')) {
+      window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+    }
+  }
 
   private syncGhostInstances(players: RoomPlayerInfo[], localId: string): void {
     const activeIds = new Set(players.filter((p) => p.id !== localId).map((p) => p.id));
@@ -300,7 +460,13 @@ class GameApp {
       if (this.spectateTargetId !== null) {
         this.spectateTargetId = null;
         this.hud.setSpectateHud(null);
-        this.hud.showFinishModal(this.lapTimeMs, this.lastFinishIsNewPb, this.network.getPlayers());
+        this.hud.showFinishModal(
+          this.lapTimeMs,
+          this.lastFinishIsNewPb,
+          this.network.getPlayers(),
+          this.isPracticeRun,
+          this.getSharedGhostCompare()
+        );
       }
       return;
     }
@@ -362,18 +528,158 @@ class GameApp {
     }
   }
 
+  private isInMultiplayerRoom(): boolean {
+    return this.network.getRoomCode() !== null;
+  }
+
+  private setPracticeMode(active: boolean): void {
+    this.isPracticeRun = active;
+    this.hud.setPracticeMode(active);
+  }
+
+  private syncCheckpointVisuals(passedUpToIndex: number): void {
+    this.trackVisuals.resetCheckpoints();
+    for (let i = 1; i <= passedUpToIndex; i++) {
+      this.trackVisuals.flashCheckpoint(i);
+    }
+  }
+
+  private handleEnterMultiplayerRoom(): void {
+    this.savedPracticeState = null;
+    this.practiceMarker.setVisible(false);
+    if (this.isPracticeRun) {
+      this.restartLap();
+    }
+  }
+
+  public quickSaveState(): void {
+    if (this.isInMultiplayerRoom()) {
+      this.hud.showPracticeToast('联机房间内已禁用练习存读档', 'warn');
+      return;
+    }
+    if (this.countdownRemaining > 0 || this.controlsLocked || this.finished) {
+      return;
+    }
+
+    const physicsSnap = this.physics.captureState();
+    this.savedPracticeState = {
+      physics: physicsSnap,
+      activeCpIndex: this.activeCpIndex,
+      lapTimeMs: this.lapTimeMs,
+      timerRunning: this.timerRunning,
+      currentSplits: [...this.currentSplits],
+      lastHintSampleIdx: this.lastHintSampleIdx,
+      currentProgress: this.currentProgress,
+      wasBoosting: this.wasBoosting,
+    };
+
+    this.practiceMarker.setPose(physicsSnap.position, physicsSnap.quaternion);
+    this.hud.showPracticeToast('SAVED STATE', 'save');
+    this.sound.playPracticeCue('save');
+  }
+
+  public quickLoadState(): void {
+    if (this.isInMultiplayerRoom()) {
+      this.hud.showPracticeToast('联机房间内已禁用练习存读档', 'warn');
+      return;
+    }
+    if (this.countdownRemaining > 0) {
+      return;
+    }
+    if (!this.savedPracticeState) {
+      this.hud.showPracticeToast('NO SAVED STATE (按 G 保存)', 'warn');
+      return;
+    }
+
+    const snap = this.savedPracticeState;
+    if (this.finished) {
+      this.finished = false;
+      this.controlsLocked = false;
+      this.lastFinishIsNewPb = false;
+      this.spectateTargetId = null;
+      this.hud.hideFinishModal();
+      this.hud.setSpectateHud(null);
+    }
+
+    this.physics.restoreState(snap.physics);
+    this.activeCpIndex = snap.activeCpIndex;
+    this.lapTimeMs = snap.lapTimeMs;
+    this.prevLapTimeMs = snap.lapTimeMs;
+    this.timerRunning = snap.timerRunning;
+    this.currentSplits = [...snap.currentSplits];
+    this.lastHintSampleIdx = snap.lastHintSampleIdx;
+    this.currentProgress = snap.currentProgress;
+    this.wasBoosting = snap.wasBoosting;
+    this.accumulator = 0;
+
+    this.practiceMarker.setPose(snap.physics.position, snap.physics.quaternion);
+    this.syncCheckpointVisuals(this.activeCpIndex);
+    this.effects.breakSkids();
+    this.camController.snap();
+    this.setPracticeMode(true);
+    this.hud.showPracticeToast('LOADED STATE', 'load');
+    this.sound.playPracticeCue('load');
+  }
+
+  public teleportToCheckpoint(cpNumber: number): void {
+    if (this.isInMultiplayerRoom()) {
+      this.hud.showPracticeToast('联机房间内已禁用检查点传送', 'warn');
+      return;
+    }
+    if (this.countdownRemaining > 0) {
+      return;
+    }
+
+    const cp = this.track.checkpoints.find((c) => !c.isStart && !c.isFinish && c.index === cpNumber);
+    if (!cp) {
+      return;
+    }
+
+    if (this.finished) {
+      this.finished = false;
+      this.controlsLocked = false;
+      this.lastFinishIsNewPb = false;
+      this.spectateTargetId = null;
+      this.hud.hideFinishModal();
+      this.hud.setSpectateHud(null);
+    }
+
+    this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
+    this.activeCpIndex = cp.index;
+    this.lapTimeMs = 0;
+    this.prevLapTimeMs = 0;
+    this.timerRunning = false;
+    this.currentSplits = [];
+    this.wasBoosting = false;
+    this.accumulator = 0;
+
+    const prog = this.track.getProgressAtPosition(this.physics.position, 0);
+    this.lastHintSampleIdx = prog.sampleIdx;
+    this.currentProgress = prog.progress;
+
+    this.syncCheckpointVisuals(this.activeCpIndex);
+    this.effects.breakSkids();
+    this.camController.snap();
+    this.setPracticeMode(true);
+    this.hud.showPracticeToast(`TELEPORT → CP ${cpNumber}`, 'teleport');
+    this.sound.playPracticeCue('teleport');
+  }
+
   public restartLap(): void {
     const start = this.track.startSpawn;
     this.physics.resetToTransform(start.pos, start.tangent, start.up);
     this.camController.snap();
     this.effects.clearSkids();
     this.trackVisuals.resetCheckpoints();
+    this.practiceMarker.setVisible(false);
     this.hud.hideFinishModal();
     this.hud.setSpectateHud(null);
 
     this.pbRecorder.reset();
+    this.setPracticeMode(false);
     this.spectateTargetId = null;
     this.lapTimeMs = 0;
+    this.prevLapTimeMs = 0;
     this.timerRunning = false;
     this.finished = false;
     this.lastFinishIsNewPb = false;
@@ -381,8 +687,10 @@ class GameApp {
     this.lastHintSampleIdx = 0;
     this.currentProgress = 0;
     this.currentSplits = [];
+    this.wasBoosting = false;
     this.controlsLocked = false;
     this.countdownRemaining = 0;
+    this.accumulator = 0;
     this.hud.setCountdown(null);
     this.network.resetLocalProgress();
   }
@@ -391,6 +699,7 @@ class GameApp {
     if (this.controlsLocked || this.finished) return;
     const cp = this.track.checkpoints[this.activeCpIndex] ?? this.track.startSpawn;
     this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
+    this.effects.breakSkids();
     this.camController.snap();
   }
 
@@ -405,7 +714,9 @@ class GameApp {
 
     if (this.timerRunning && !this.finished) {
       this.lapTimeMs += dtMs;
-      this.pbRecorder.tick120Hz(this.physics.position, this.physics.quaternion);
+      if (!this.isPracticeRun) {
+        this.pbRecorder.tick120Hz(this.physics.position, this.physics.quaternion);
+      }
     }
 
     if (this.physics.position.y < -40) {
@@ -449,7 +760,7 @@ class GameApp {
     this.sound.playFinish();
 
     let isNewPb = false;
-    if (this.pbTimeMs === null || this.lapTimeMs < this.pbTimeMs) {
+    if (!this.isPracticeRun && (this.pbTimeMs === null || this.lapTimeMs < this.pbTimeMs)) {
       this.pbTimeMs = this.lapTimeMs;
       this.pbSplits = [...this.currentSplits];
       localStorage.setItem(PB_TIME_KEY, String(Math.round(this.pbTimeMs)));
@@ -461,6 +772,7 @@ class GameApp {
       const ghostData = this.pbRecorder.encode(this.lapTimeMs);
       if (ghostData) {
         this.pbGhost.saveAndLoad(ghostData);
+        this.hud.setCanShareGhost(this.pbGhost.hasRecording());
       }
     }
     this.lastFinishIsNewPb = isNewPb;
@@ -475,7 +787,13 @@ class GameApp {
     } else {
       this.spectateTargetId = null;
       this.hud.setSpectateHud(null);
-      this.hud.showFinishModal(this.lapTimeMs, isNewPb, this.network.getPlayers());
+      this.hud.showFinishModal(
+        this.lapTimeMs,
+        isNewPb,
+        this.network.getPlayers(),
+        this.isPracticeRun,
+        this.getSharedGhostCompare()
+      );
     }
   }
 
@@ -529,6 +847,7 @@ class GameApp {
 
     this.accumulator += frameDt;
     while (this.accumulator >= FIXED_DT) {
+      this.prevLapTimeMs = this.lapTimeMs;
       this.physics.step(FIXED_DT, inputState, this.collider, lockMode);
       this.updateRaceProgress(FIXED_DT * 1000);
       this.accumulator -= FIXED_DT;
@@ -536,6 +855,10 @@ class GameApp {
 
     const alpha = this.accumulator / FIXED_DT;
     this.physics.getInterpolatedTransform(alpha, this.interpPos, this.interpQuat);
+    const renderLapTimeMs =
+      this.timerRunning && !this.finished
+        ? THREE.MathUtils.lerp(this.prevLapTimeMs, this.lapTimeMs, alpha)
+        : this.lapTimeMs;
     const telemetry = this.physics.getTelemetry();
 
     // Update Local Car Visuals
@@ -608,11 +931,16 @@ class GameApp {
       this.environment.update(this.interpPos);
     }
 
-    // Update PB Ghost playback synchronized with current lap timer
-    this.pbGhost.update(frameDt, this.lapTimeMs, this.camera, !this.finished);
+    // Refresh camera world matrix once before projecting 3D ghost nameplates to prevent 1-frame lag
+    this.camera.updateMatrixWorld();
 
-    // Update Track, FX & Audio
+    // Update PB Ghost & Shared Ghost playback strictly once per render frame, phase-locked to interpolated car & camera
+    this.pbGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished);
+    this.sharedGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished);
+
+    // Update Track, Practice Save Marker, FX & Audio
     this.trackVisuals.update(frameDt);
+    this.practiceMarker.update(frameDt);
     this.effects.update(
       frameDt,
       this.interpQuat,
@@ -669,6 +997,9 @@ class GameApp {
       hudRoot.dataset.boosting = telemetry.isBoosting ? '1' : '0';
       hudRoot.dataset.drifting = telemetry.isDrifting ? '1' : '0';
       hudRoot.dataset.pbGhost = this.pbGhost.hasRecording() ? '1' : '0';
+      hudRoot.dataset.sharedGhost = this.sharedGhost.hasGhost() ? '1' : '0';
+      hudRoot.dataset.practice = this.isPracticeRun ? '1' : '0';
+      hudRoot.dataset.hasSave = this.savedPracticeState ? '1' : '0';
       hudRoot.dataset.spectating = this.spectateTargetId ? '1' : '0';
       hudRoot.dataset.tuningSpeed = this.physics.getTuning().topSpeed.toFixed(2);
       hudRoot.dataset.carColor = this.localColor;
