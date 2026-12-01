@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TM Stadium P2P — 3D 竞速原型</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <canvas id="speedlines"></canvas>
+    <div id="nameplates"></div>
+
+    <div id="hud">
+      <!-- Top-Left: Multiplayer Room Panel -->
+      <div class="hud-panel room-panel" id="room-panel">
+        <div class="room-header">
+          <span class="brand-tag">STADIUM P2P</span>
+          <span class="net-pill" id="net-status">单人练图</span>
+        </div>
+
+        <div class="name-row">
+          <label for="player-name">车手</label>
+          <input id="player-name" type="text" maxlength="12" value="Racer" spellcheck="false" />
+        </div>
+
+        <div class="color-row" id="color-picker-row">
+          <span class="color-label">涂装</span>
+          <div class="color-swatches">
+            <button type="button" class="color-swatch selected" data-color="#FFE600" style="background:#FFE600" title="荧光黄"></button>
+            <button type="button" class="color-swatch" data-color="#00F5D4" style="background:#00F5D4" title="赛博青"></button>
+            <button type="button" class="color-swatch" data-color="#FF5500" style="background:#FF5500" title="烈焰橙"></button>
+            <button type="button" class="color-swatch" data-color="#B537F2" style="background:#B537F2" title="霓虹紫"></button>
+            <button type="button" class="color-swatch" data-color="#38BDF8" style="background:#38BDF8" title="冰川蓝"></button>
+            <button type="button" class="color-swatch" data-color="#FF2E63" style="background:#FF2E63" title="樱桃红"></button>
+            <input id="color-custom" type="color" value="#FFE600" title="自定义车身颜色" />
+          </div>
+        </div>
+
+        <div class="room-actions" id="room-lobby-controls">
+          <button id="btn-create-room" class="btn btn-primary" type="button">创建房间</button>
+          <div class="join-group">
+            <input
+              id="input-room-code"
+              type="text"
+              maxlength="4"
+              placeholder="房间码"
+              spellcheck="false"
+              autocomplete="off"
+            />
+            <button id="btn-join-room" class="btn btn-secondary" type="button">加入</button>
+          </div>
+        </div>
+
+        <div class="room-active hidden" id="room-active-controls">
+          <div class="room-code-bar">
+            <span>房间码 <strong id="display-room-code">----</strong></span>
+            <button id="btn-copy-code" class="btn btn-mini" type="button" title="复制一键邀请链接">复制链接</button>
+            <button id="btn-leave-room" class="btn btn-mini btn-danger" type="button">退出</button>
+          </div>
+          <ul class="player-list" id="player-list"></ul>
+          <button id="btn-start-race" class="btn btn-accent hidden" type="button">
+            3-2-1 同步发车
+          </button>
+        </div>
+      </div>
+
+      <!-- Top-Center: Race Timer, Checkpoints & Split Delta -->
+      <div class="timer-cluster">
+        <div class="timer-box">
+          <div class="lap-timer" id="lap-timer">00:00.000</div>
+          <div class="cp-badge" id="cp-badge">CP 0 / 4</div>
+        </div>
+        <div class="split-toast hidden" id="split-toast">+0.000s</div>
+      </div>
+
+      <!-- Center Countdown Banner -->
+      <div class="countdown-banner hidden" id="countdown-banner">3</div>
+
+      <!-- Top-Right: Audio, Tuning, Camera, PB & Keybinds -->
+      <div class="right-cluster">
+        <div class="hud-panel right-panel">
+          <div class="right-top-row">
+            <div class="pb-box">PB <span id="pb-time">--:--.---</span></div>
+            <button id="btn-tuning" class="btn btn-mini" type="button" title="手感微调">⚙️ Tuning</button>
+            <button id="btn-mute" class="btn btn-mini" type="button" title="静音/取消静音">🔊 音效</button>
+          </div>
+          <div class="cam-row">视角: <span id="cam-label">追尾 (C)</span></div>
+          <div class="keybinds">
+            <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 驾驶/漂移/空刹</span>
+            <span><kbd>R</kbd> 检查点重置</span>
+            <span><kbd>Backspace</kbd> 重开</span>
+            <span><kbd>C</kbd> 视角</span>
+          </div>
+        </div>
+
+        <!-- Collapsible Real-Time Physics Tuning Panel (default hidden) -->
+        <div class="hud-panel tuning-panel hidden" id="tuning-panel">
+          <div class="tuning-header">
+            <span>手感微调 (实时生效)</span>
+            <button id="btn-tuning-reset" class="btn btn-mini" type="button">恢复默认</button>
+          </div>
+          <label class="tune-row">
+            <span>转向灵敏度 <strong id="val-tune-steer">1.00x</strong></span>
+            <input id="tune-steer" type="range" min="0.6" max="1.5" step="0.05" value="1.0" />
+          </label>
+          <label class="tune-row">
+            <span>漂移抓地力 <strong id="val-tune-drift">1.00x</strong></span>
+            <input id="tune-drift" type="range" min="0.5" max="1.5" step="0.05" value="1.0" />
+          </label>
+          <label class="tune-row">
+            <span>最大极速 <strong id="val-tune-speed">1.00x</strong></span>
+            <input id="tune-speed" type="range" min="0.8" max="1.3" step="0.05" value="1.0" />
+          </label>
+          <label class="tune-row">
+            <span>重力倍数 <strong id="val-tune-gravity">1.00x</strong></span>
+            <input id="tune-gravity" type="range" min="0.8" max="1.3" step="0.05" value="1.0" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Bottom-Center: Speedometer, Gear, RPM & State Badges -->
+      <div class="speedo-cluster" id="speedo-cluster">
+        <div class="state-badges">
+          <span class="state-badge badge-drift hidden" id="badge-drift">TECH DRIFT</span>
+          <span class="state-badge badge-boost hidden" id="badge-boost">BOOST</span>
+          <span class="state-badge badge-airbrake hidden" id="badge-airbrake">AIR BRAKE</span>
+        </div>
+        <div class="speedo-box">
+          <div class="gear-box" id="gear-display">1</div>
+          <div class="speed-readout">
+            <span class="speed-num" id="speed-num">0</span>
+            <span class="speed-unit">KM/H</span>
+          </div>
+          <div class="rpm-bar-wrap" id="rpm-bars"></div>
+        </div>
+      </div>
+
+      <!-- Bottom-Center: Post-Finish Spectator Bar -->
+      <div class="spectate-bar hidden" id="spectate-bar">
+        <span class="spectate-tag">观战中</span>
+        <span class="player-dot" id="spectate-dot"></span>
+        <strong id="spectate-name">Racer</strong>
+        <span class="spectate-rank" id="spectate-rank">#2 / 2</span>
+        <span class="spectate-speed" id="spectate-speed">0 KM/H</span>
+        <span class="spectate-hint"><kbd>Tab</kbd> 切换观战队友</span>
+        <button id="btn-show-leaderboard" class="btn btn-mini btn-primary" type="button">查看榜单</button>
+      </div>
+
+      <!-- Finish Leaderboard Modal -->
+      <div class="finish-modal hidden" id="finish-modal">
+        <div class="finish-card">
+          <div class="finish-title">FINISH!</div>
+          <div class="finish-time" id="finish-personal-time">00:00.000</div>
+          <div class="finish-pb hidden" id="finish-new-pb">NEW PERSONAL BEST!</div>
+          <table class="rank-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>车手</th>
+                <th>成绩 / 进度</th>
+                <th>差距</th>
+              </tr>
+            </thead>
+            <tbody id="rank-tbody"></tbody>
+          </table>
+          <div class="finish-actions">
+            <button id="btn-restart-lap" class="btn btn-primary" type="button">重跑本圈 (Backspace)</button>
+            <button id="btn-finish-sync" class="btn btn-accent hidden" type="button">同步发车</button>
+            <button id="btn-close-finish" class="btn btn-secondary" type="button">关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
