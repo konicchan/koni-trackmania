@@ -710,6 +710,7 @@ function buildRollercoasterRushDef(): TrackDefinition {
       { t: 0.015, index: 0, isStart: true },
       { t: 0.27, index: 1 },
       { t: 0.65, index: 2 },
+      { t: 0.8964, index: 3 },
     ],
   };
 
@@ -731,7 +732,6 @@ function buildRollercoasterRushDef(): TrackDefinition {
     ],
     boostRanges: [[0.2, 0.28]],
     checkpointTs: [
-      { t: 0.12, index: 3 },
       { t: 0.38, index: 4 },
       { t: 0.68, index: 5, isFinish: true },
     ],

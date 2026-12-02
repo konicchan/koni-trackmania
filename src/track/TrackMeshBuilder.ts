@@ -593,10 +593,38 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
   }
 
   // 5c. Architectural Ground Support Pillars for Elevated Segments (skip underpasses/crossings/loops)
-  const pillarUnitGeo = new THREE.BoxGeometry(1, 1, 1);
+  // Top face of each pillar is sloped to match the track's underbelly plane (s.pos - 1.15 * s.up)
+  // so steeply banked turns & ramps never suffer from flat-box corner poke-through or floating gaps.
   const loopFrameGeo = new THREE.BoxGeometry(1, 1, 1);
   const allSamples = track.samples;
   const totalSamples = allSamples.length;
+
+  const pillarPositions: number[] = [];
+  const pillarIndices: number[] = [];
+  let pillarVIdx = 0;
+  const worldUp = new THREE.Vector3(0, 1, 0);
+  const hFwd = new THREE.Vector3();
+  const hRight = new THREE.Vector3();
+  const planeAnchor = new THREE.Vector3();
+
+  const pushPillarQuad = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    p3: [number, number, number]
+  ) => {
+    pillarPositions.push(
+      p0[0], p0[1], p0[2],
+      p1[0], p1[1], p1[2],
+      p2[0], p2[1], p2[2],
+      p3[0], p3[1], p3[2]
+    );
+    pillarIndices.push(
+      pillarVIdx, pillarVIdx + 1, pillarVIdx + 2,
+      pillarVIdx, pillarVIdx + 2, pillarVIdx + 3
+    );
+    pillarVIdx += 4;
+  };
 
   for (let i = 18; i < totalSamples - 12; i += 44) {
     const s = allSamples[i];
@@ -627,14 +655,56 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     }
     if (blockedBelow) continue;
 
-    const colHeight = Math.max(2, s.pos.y - 1.35);
+    hFwd.set(s.tangent.x, 0, s.tangent.z);
+    if (hFwd.lengthSq() < 1e-6) hFwd.set(0, 0, -1);
+    else hFwd.normalize();
+    hRight.crossVectors(hFwd, worldUp).normalize();
+
     const colWidth = Math.min(3.4, Math.max(2.0, s.halfWidth * 0.28));
-    const col = new THREE.Mesh(pillarUnitGeo, supportPillarMat);
-    col.scale.set(colWidth, colHeight, colWidth * 1.15);
-    col.position.set(s.pos.x, colHeight * 0.5, s.pos.z);
-    col.castShadow = false;
-    col.receiveShadow = true;
-    group.add(col);
+    const hx = colWidth * 0.5;
+    const hz = colWidth * 1.15 * 0.5;
+
+    // Anchor top plane 1.15m perpendicularly below road deck (0.15m tucked inside the -1.3m underbelly)
+    planeAnchor.copy(s.pos).addScaledVector(s.up, -1.15);
+
+    const offsets: [number, number][] = [
+      [-hx, -hz],
+      [hx, -hz],
+      [hx, hz],
+      [-hx, hz],
+    ];
+    const bot: [number, number, number][] = [];
+    const top: [number, number, number][] = [];
+    let minTopY = Infinity;
+
+    for (const [ox, oz] of offsets) {
+      const cx = s.pos.x + hRight.x * ox + hFwd.x * oz;
+      const cz = s.pos.z + hRight.z * ox + hFwd.z * oz;
+      const topY =
+        planeAnchor.y -
+        ((cx - planeAnchor.x) * s.up.x + (cz - planeAnchor.z) * s.up.z) / s.up.y;
+      if (topY < minTopY) minTopY = topY;
+      bot.push([cx, 0, cz]);
+      top.push([cx, topY, cz]);
+    }
+    if (minTopY < 2.0) continue;
+
+    for (let k = 0; k < 4; k++) {
+      const next = (k + 1) & 3;
+      pushPillarQuad(bot[k], bot[next], top[next], top[k]);
+    }
+    pushPillarQuad(top[0], top[1], top[2], top[3]);
+  }
+
+  if (pillarPositions.length > 0) {
+    const pillarsGeo = new THREE.BufferGeometry();
+    pillarsGeo.setAttribute('position', new THREE.Float32BufferAttribute(pillarPositions, 3));
+    pillarsGeo.setIndex(pillarIndices);
+    pillarsGeo.computeVertexNormals();
+    const pillarsMesh = new THREE.Mesh(pillarsGeo, supportPillarMat);
+    pillarsMesh.castShadow = false;
+    pillarsMesh.receiveShadow = true;
+    group.add(pillarsMesh);
   }
 
   // 5d. Outer Steel Frame Ribs on 360° Helix Loop segments
@@ -827,7 +897,6 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
       });
       if (!disposedGeos.has(ringGeo)) ringGeo.dispose();
       if (!disposedMats.has(ringMat)) ringMat.dispose();
-      if (!disposedGeos.has(pillarUnitGeo)) pillarUnitGeo.dispose();
       if (!disposedGeos.has(loopFrameGeo)) loopFrameGeo.dispose();
       for (const m of [tunnelShellMat, domeShellMat, enclosureRibMat, supportPillarMat]) {
         if (!disposedMats.has(m)) m.dispose();
