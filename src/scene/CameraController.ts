@@ -32,6 +32,10 @@ export class CameraController {
   ): void {
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(carQuat).normalize();
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(carQuat).normalize();
+    const worldUp = new THREE.Vector3(0, 1, 0);
+    const upDot = up.dot(worldUp);
+    // Smoothly drop worldUp blending when entering vertical/inverted 360 loops so camera never flips
+    const uprightFactor = THREE.MathUtils.smoothstep(upDot, 0.15, 0.55);
     const speedRatio = THREE.MathUtils.clamp(speedKmh / 310, 0, 1);
 
     if (this.mode === 'bumper' && !forceChase) {
@@ -47,7 +51,10 @@ export class CameraController {
       const lookPos = camPos.clone().addScaledVector(forward, 25);
 
       camera.position.copy(camPos);
-      camera.up.copy(up).lerp(new THREE.Vector3(0, 1, 0), 0.35).normalize();
+      const bumperUp = up.clone().lerp(worldUp, 0.35 * uprightFactor);
+      if (bumperUp.lengthSq() < 1e-4) bumperUp.copy(up);
+      else bumperUp.normalize();
+      camera.up.copy(bumperUp);
       camera.lookAt(lookPos);
       this.needSnap = false;
       return;
@@ -69,8 +76,9 @@ export class CameraController {
     const dist = THREE.MathUtils.lerp(6.1, 7.8, speedRatio) + (isBoosting ? 0.55 : 0);
     const height = THREE.MathUtils.lerp(2.25, 2.75, speedRatio);
 
-    const worldUp = new THREE.Vector3(0, 1, 0);
-    const blendedUp = up.clone().lerp(worldUp, 0.6).normalize();
+    const blendedUp = up.clone().lerp(worldUp, 0.6 * uprightFactor);
+    if (blendedUp.lengthSq() < 1e-4) blendedUp.copy(up);
+    else blendedUp.normalize();
 
     const desiredPos = carPos
       .clone()
@@ -89,10 +97,13 @@ export class CameraController {
     } else {
       const posAlpha = 1 - Math.exp(-dt * 12.5);
       const lookAlpha = 1 - Math.exp(-dt * 16.0);
-      const upAlpha = 1 - Math.exp(-dt * 8.0);
+      const upRate = THREE.MathUtils.lerp(18.0, 8.0, uprightFactor);
+      const upAlpha = 1 - Math.exp(-dt * upRate);
       this.smoothedPos.lerp(desiredPos, posAlpha);
       this.smoothedLook.lerp(desiredLook, lookAlpha);
-      this.smoothedUp.lerp(blendedUp, upAlpha).normalize();
+      this.smoothedUp.lerp(blendedUp, upAlpha);
+      if (this.smoothedUp.lengthSq() < 1e-4) this.smoothedUp.copy(blendedUp);
+      else this.smoothedUp.normalize();
     }
 
     camera.position.copy(this.smoothedPos);

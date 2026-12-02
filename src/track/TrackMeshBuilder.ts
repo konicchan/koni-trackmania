@@ -7,16 +7,17 @@ export interface TrackVisuals {
   update: (dt: number) => void;
   flashCheckpoint: (cpIndex: number) => void;
   resetCheckpoints: () => void;
+  dispose: () => void;
 }
 
-function createRoadTexture(): THREE.CanvasTexture {
+function createRoadTexture(roadBase: string, roadAccent: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
   // Clean light-charcoal Stadium asphalt/concrete
-  ctx.fillStyle = '#333b48';
+  ctx.fillStyle = roadBase;
   ctx.fillRect(0, 0, 512, 512);
 
   // Subtle surface grain
@@ -24,7 +25,7 @@ function createRoadTexture(): THREE.CanvasTexture {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
     const v = 45 + Math.floor(Math.random() * 24);
-    ctx.fillStyle = `rgb(${v},${v + 5},${v + 12})`;
+    ctx.fillStyle = `rgba(${v},${v + 5},${v + 12},0.35)`;
     ctx.fillRect(x, y, 2, 2);
   }
 
@@ -45,8 +46,8 @@ function createRoadTexture(): THREE.CanvasTexture {
   ctx.fillRect(10, 0, 12, 512);
   ctx.fillRect(490, 0, 12, 512);
 
-  // Subtle inner cyan Stadium accent lines
-  ctx.fillStyle = 'rgba(0, 229, 255, 0.35)';
+  // Subtle inner themed Stadium accent lines
+  ctx.fillStyle = roadAccent;
   ctx.fillRect(28, 0, 4, 512);
   ctx.fillRect(480, 0, 4, 512);
 
@@ -86,17 +87,17 @@ function createCurbTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createBoostTexture(): THREE.CanvasTexture {
+function createBoostTexture(boostBg: string, boostChevron: string, boostRail: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
 
-  ctx.fillStyle = '#062c3a';
+  ctx.fillStyle = boostBg;
   ctx.fillRect(0, 0, 256, 256);
 
-  // Glowing cyan chevrons pointing forward (-V / up in canvas)
-  ctx.fillStyle = '#00f5ff';
+  // Glowing themed chevrons pointing forward (-V / up in canvas)
+  ctx.fillStyle = boostChevron;
   for (let row = 0; row < 2; row++) {
     const yOff = row * 128;
     ctx.beginPath();
@@ -111,7 +112,7 @@ function createBoostTexture(): THREE.CanvasTexture {
   }
 
   // Side neon rails
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillStyle = boostRail;
   ctx.fillRect(0, 0, 14, 256);
   ctx.fillRect(242, 0, 14, 256);
 
@@ -204,12 +205,112 @@ function buildRibbon(
   return geo;
 }
 
+function buildArchEnclosure(
+  samples: TrackSample[],
+  startIdx: number,
+  endIdx: number,
+  targetKind: 'tunnel' | 'dome',
+  archSteps = 10
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  let vIdx = 0;
+
+  const archPt = (s: TrackSample, k: number): THREE.Vector3 => {
+    const theta = (k / archSteps) * Math.PI; // 0 (right edge) -> PI (left edge)
+    const rx = (s.halfWidth + 1.08) * Math.cos(theta);
+    const crownH = Math.max(7.8, s.halfWidth * 0.72);
+    const ry = 0.25 + crownH * Math.sin(theta);
+    return s.pos.clone().addScaledVector(s.right, rx).addScaledVector(s.up, ry);
+  };
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    if (a.enclosure !== targetKind || b.enclosure !== targetKind) continue;
+
+    for (let k = 0; k < archSteps; k++) {
+      const a0 = archPt(a, k);
+      const a1 = archPt(a, k + 1);
+      const b0 = archPt(b, k);
+      const b1 = archPt(b, k + 1);
+
+      positions.push(a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z);
+      indices.push(vIdx, vIdx + 1, vIdx + 2, vIdx + 1, vIdx + 3, vIdx + 2);
+      vIdx += 4;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  if (positions.length > 0) geo.computeVertexNormals();
+  return geo;
+}
+
+function buildArchRibs(
+  samples: TrackSample[],
+  startIdx: number,
+  endIdx: number,
+  targetKind: 'tunnel' | 'dome',
+  ribStrideSamples = 7,
+  archSteps = 12
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  let vIdx = 0;
+
+  const ribHalfLen = 0.34;
+  const inset = targetKind === 'tunnel' ? -0.14 : 0.1;
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const s = samples[i];
+    if (s.enclosure !== targetKind) continue;
+    const isStartEdge = i === startIdx || samples[i - 1].enclosure !== targetKind;
+    const isEndEdge = i === endIdx || samples[i + 1].enclosure !== targetKind;
+    if (!isStartEdge && !isEndEdge && i % ribStrideSamples !== 0) continue;
+
+    const rSpan = s.halfWidth + 1.08 + inset;
+    const crownH = Math.max(7.8, s.halfWidth * 0.72) + inset;
+
+    for (let k = 0; k < archSteps; k++) {
+      const th0 = (k / archSteps) * Math.PI;
+      const th1 = ((k + 1) / archSteps) * Math.PI;
+
+      const p0 = s.pos
+        .clone()
+        .addScaledVector(s.right, rSpan * Math.cos(th0))
+        .addScaledVector(s.up, 0.25 + crownH * Math.sin(th0));
+      const p1 = s.pos
+        .clone()
+        .addScaledVector(s.right, rSpan * Math.cos(th1))
+        .addScaledVector(s.up, 0.25 + crownH * Math.sin(th1));
+
+      const a0 = p0.clone().addScaledVector(s.tangent, -ribHalfLen);
+      const a1 = p1.clone().addScaledVector(s.tangent, -ribHalfLen);
+      const b0 = p0.clone().addScaledVector(s.tangent, ribHalfLen);
+      const b1 = p1.clone().addScaledVector(s.tangent, ribHalfLen);
+
+      positions.push(a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z);
+      indices.push(vIdx, vIdx + 1, vIdx + 2, vIdx + 1, vIdx + 3, vIdx + 2);
+      vIdx += 4;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  if (positions.length > 0) geo.computeVertexNormals();
+  return geo;
+}
+
 export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
   const group = new THREE.Group();
+  const theme = track.theme;
 
-  const roadTex = createRoadTexture();
+  const roadTex = createRoadTexture(theme.roadBase, theme.roadAccent);
   const curbTex = createCurbTexture();
-  const boostTex = createBoostTexture();
+  const boostTex = createBoostTexture(theme.boostBg, theme.boostChevron, theme.boostRail);
   const checkerTex = createCheckerTexture();
 
   const roadMat = new THREE.MeshStandardMaterial({
@@ -220,7 +321,7 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
 
   const boostMat = new THREE.MeshStandardMaterial({
     map: boostTex,
-    emissive: new THREE.Color('#00d8ff'),
+    emissive: new THREE.Color(theme.boostChevron),
     emissiveMap: boostTex,
     emissiveIntensity: 1.45,
     roughness: 0.25,
@@ -234,26 +335,58 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
   });
 
   const wallMat = new THREE.MeshStandardMaterial({
-    color: '#cbd5e1',
+    color: theme.wallColor,
     roughness: 0.4,
     metalness: 0.35,
     side: THREE.DoubleSide,
   });
 
   const railAccentMat = new THREE.MeshStandardMaterial({
-    color: '#0284c7',
-    emissive: '#0284c7',
-    emissiveIntensity: 0.35,
+    color: theme.railAccent,
+    emissive: theme.railAccent,
+    emissiveIntensity: 0.42,
     roughness: 0.3,
     metalness: 0.5,
     side: THREE.DoubleSide,
   });
 
   const underbellyMat = new THREE.MeshStandardMaterial({
-    color: '#1e293b',
+    color: theme.underbelly,
     roughness: 0.65,
     metalness: 0.4,
     side: THREE.DoubleSide,
+  });
+
+  const tunnelShellMat = new THREE.MeshStandardMaterial({
+    color: theme.enclosureShell,
+    roughness: 0.55,
+    metalness: 0.38,
+    side: THREE.DoubleSide,
+  });
+
+  const domeShellMat = new THREE.MeshStandardMaterial({
+    color: theme.enclosureShell,
+    transparent: true,
+    opacity: Math.min(0.24, Math.max(0.12, theme.enclosureShellOpacity)),
+    roughness: 0.16,
+    metalness: 0.45,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+
+  const enclosureRibMat = new THREE.MeshStandardMaterial({
+    color: theme.enclosureRib,
+    emissive: theme.enclosureRib,
+    emissiveIntensity: 1.25,
+    roughness: 0.25,
+    metalness: 0.4,
+    side: THREE.DoubleSide,
+  });
+
+  const supportPillarMat = new THREE.MeshStandardMaterial({
+    color: theme.pillarColor,
+    roughness: 0.5,
+    metalness: 0.42,
   });
 
   for (const [startIdx, endIdx] of track.sectionSampleRanges) {
@@ -341,7 +474,7 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     );
     if (leftWallGeo.attributes.position.count > 0) {
       const m = new THREE.Mesh(leftWallGeo, wallMat);
-      m.castShadow = true;
+      m.castShadow = false;
       m.receiveShadow = true;
       group.add(m);
     }
@@ -359,7 +492,7 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     );
     if (rightWallGeo.attributes.position.count > 0) {
       const m = new THREE.Mesh(rightWallGeo, wallMat);
-      m.castShadow = true;
+      m.castShadow = false;
       m.receiveShadow = true;
       group.add(m);
     }
@@ -430,6 +563,98 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
       0.05
     );
     group.add(new THREE.Mesh(rightSkirtGeo, underbellyMat));
+
+    // 5b. Arched Tunnels & Semi-Transparent Glass Domes (pure visual enclosures)
+    const tunnelGeo = buildArchEnclosure(track.samples, startIdx, endIdx, 'tunnel', 10);
+    if (tunnelGeo.attributes.position.count > 0) {
+      group.add(new THREE.Mesh(tunnelGeo, tunnelShellMat));
+      const tunnelRibsGeo = buildArchRibs(track.samples, startIdx, endIdx, 'tunnel', 7, 12);
+      if (tunnelRibsGeo.attributes.position.count > 0) {
+        group.add(new THREE.Mesh(tunnelRibsGeo, enclosureRibMat));
+      } else {
+        tunnelRibsGeo.dispose();
+      }
+    } else {
+      tunnelGeo.dispose();
+    }
+
+    const domeGeo = buildArchEnclosure(track.samples, startIdx, endIdx, 'dome', 10);
+    if (domeGeo.attributes.position.count > 0) {
+      group.add(new THREE.Mesh(domeGeo, domeShellMat));
+      const domeRibsGeo = buildArchRibs(track.samples, startIdx, endIdx, 'dome', 8, 12);
+      if (domeRibsGeo.attributes.position.count > 0) {
+        group.add(new THREE.Mesh(domeRibsGeo, enclosureRibMat));
+      } else {
+        domeRibsGeo.dispose();
+      }
+    } else {
+      domeGeo.dispose();
+    }
+  }
+
+  // 5c. Architectural Ground Support Pillars for Elevated Segments (skip underpasses/crossings/loops)
+  const pillarUnitGeo = new THREE.BoxGeometry(1, 1, 1);
+  const loopFrameGeo = new THREE.BoxGeometry(1, 1, 1);
+  const allSamples = track.samples;
+  const totalSamples = allSamples.length;
+
+  for (let i = 18; i < totalSamples - 12; i += 44) {
+    const s = allSamples[i];
+    if (s.isLoop || s.pos.y < 20 || s.up.y < 0.72 || s.enclosure !== 'none') continue;
+
+    // Skip near checkpoint arches
+    let nearCp = false;
+    for (const cp of track.checkpoints) {
+      if (cp.pos.distanceToSquared(s.pos) < 324) {
+        nearCp = true;
+        break;
+      }
+    }
+    if (nearCp) continue;
+
+    // Skip if another distant track segment runs directly underneath
+    let blockedBelow = false;
+    for (let j = 0; j < totalSamples; j += 3) {
+      if (Math.abs(j - i) < 30) continue;
+      const other = allSamples[j];
+      if (other.pos.y >= s.pos.y - 1.5) continue;
+      const dx = other.pos.x - s.pos.x;
+      const dz = other.pos.z - s.pos.z;
+      if (dx * dx + dz * dz < 529) {
+        blockedBelow = true;
+        break;
+      }
+    }
+    if (blockedBelow) continue;
+
+    const colHeight = Math.max(2, s.pos.y - 1.35);
+    const colWidth = Math.min(3.4, Math.max(2.0, s.halfWidth * 0.28));
+    const col = new THREE.Mesh(pillarUnitGeo, supportPillarMat);
+    col.scale.set(colWidth, colHeight, colWidth * 1.15);
+    col.position.set(s.pos.x, colHeight * 0.5, s.pos.z);
+    col.castShadow = false;
+    col.receiveShadow = true;
+    group.add(col);
+  }
+
+  // 5d. Outer Steel Frame Ribs on 360° Helix Loop segments
+  const loopRibBasis = new THREE.Matrix4();
+  for (let i = 0; i < totalSamples; i += 10) {
+    const s = allSamples[i];
+    if (!s.isLoop) continue;
+    loopRibBasis.makeBasis(s.right.clone(), s.up.clone(), s.tangent.clone().negate());
+
+    const outerBeam = new THREE.Mesh(loopFrameGeo, supportPillarMat);
+    outerBeam.position.copy(s.pos).addScaledVector(s.up, -1.85);
+    outerBeam.quaternion.setFromRotationMatrix(loopRibBasis);
+    outerBeam.scale.set(s.halfWidth * 2 + 3.2, 0.9, 1.0);
+    group.add(outerBeam);
+
+    const accentBar = new THREE.Mesh(loopFrameGeo, enclosureRibMat);
+    accentBar.position.copy(s.pos).addScaledVector(s.up, -2.35);
+    accentBar.quaternion.setFromRotationMatrix(loopRibBasis);
+    accentBar.scale.set(s.halfWidth * 2 + 2.4, 0.24, 0.5);
+    group.add(accentBar);
   }
 
   // 6. Start Gantry, Checkpoint Arches & Finish Arch
@@ -487,10 +712,10 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     archGroup.add(crossBar);
 
     const accentColor = cp.isStart
-      ? '#38bdf8'
+      ? theme.ringColor
       : cp.isFinish
       ? '#facc15'
-      : '#00e5ff';
+      : theme.ringColor;
 
     const stripMat = new THREE.MeshStandardMaterial({
       color: accentColor,
@@ -531,28 +756,41 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     group.add(archGroup);
   }
 
-  // 7. Floating Stadium Sky Rings guiding the big Jump Gap
-  const midJump = track.jumpGap.takeoffPos
-    .clone()
-    .lerp(track.jumpGap.landingPos, 0.5)
-    .add(new THREE.Vector3(0, 9, 0));
+  // 7. Floating Stadium Sky Rings guiding every Jump Gap (aligned perpendicular to launch axis)
+  const skyRings: THREE.Mesh[] = [];
   const ringGeo = new THREE.TorusGeometry(11.5, 0.35, 10, 40);
   const ringMat = new THREE.MeshStandardMaterial({
-    color: '#00f5ff',
-    emissive: '#00e5ff',
+    color: theme.ringColor,
+    emissive: theme.ringColor,
     emissiveIntensity: 1.2,
     roughness: 0.2,
   });
-  const skyRing = new THREE.Mesh(ringGeo, ringMat);
-  skyRing.position.copy(midJump);
-  group.add(skyRing);
+  const zAxis = new THREE.Vector3(0, 0, 1);
+
+  for (const gap of track.jumpGaps) {
+    const midJump = gap.takeoffPos
+      .clone()
+      .lerp(gap.landingPos, 0.5)
+      .add(new THREE.Vector3(0, 9, 0));
+    const skyRing = new THREE.Mesh(ringGeo, ringMat);
+    skyRing.position.copy(midJump);
+    const horizTan = new THREE.Vector3(gap.tangent.x, 0, gap.tangent.z);
+    if (horizTan.lengthSq() > 1e-6) {
+      horizTan.normalize();
+      skyRing.quaternion.setFromUnitVectors(zAxis, horizTan);
+    }
+    group.add(skyRing);
+    skyRings.push(skyRing);
+  }
 
   return {
     group,
     update(dt: number) {
       // Scroll chevron boost texture forward
       boostTex.offset.y -= dt * 2.2;
-      skyRing.rotation.z += dt * 0.4;
+      for (const ring of skyRings) {
+        ring.rotateZ(dt * 0.4);
+      }
     },
     flashCheckpoint(cpIndex: number) {
       const mat = cpLightMaterials.get(cpIndex);
@@ -564,10 +802,40 @@ export function buildTrackVisuals(track: StadiumTrack): TrackVisuals {
     },
     resetCheckpoints() {
       cpLightMaterials.forEach((mat) => {
-        mat.color.set('#00e5ff');
-        mat.emissive.set('#00e5ff');
+        mat.color.set(theme.ringColor);
+        mat.emissive.set(theme.ringColor);
         mat.emissiveIntensity = 1.5;
       });
+    },
+    dispose() {
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      group.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          if (obj.geometry && !disposedGeos.has(obj.geometry)) {
+            disposedGeos.add(obj.geometry);
+            obj.geometry.dispose();
+          }
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (mat && !disposedMats.has(mat)) {
+              disposedMats.add(mat);
+              mat.dispose();
+            }
+          }
+        }
+      });
+      if (!disposedGeos.has(ringGeo)) ringGeo.dispose();
+      if (!disposedMats.has(ringMat)) ringMat.dispose();
+      if (!disposedGeos.has(pillarUnitGeo)) pillarUnitGeo.dispose();
+      if (!disposedGeos.has(loopFrameGeo)) loopFrameGeo.dispose();
+      for (const m of [tunnelShellMat, domeShellMat, enclosureRibMat, supportPillarMat]) {
+        if (!disposedMats.has(m)) m.dispose();
+      }
+      roadTex.dispose();
+      curbTex.dispose();
+      boostTex.dispose();
+      checkerTex.dispose();
     },
   };
 }

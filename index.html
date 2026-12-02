@@ -15,7 +15,7 @@
       <div class="hud-panel room-panel" id="room-panel">
         <div class="room-header">
           <span class="brand-tag">STADIUM P2P</span>
-          <span class="net-pill" id="net-status">单人练图</span>
+          <button type="button" class="net-pill" id="net-status" title="点击折叠或展开面板">单人练图</button>
         </div>
 
         <div class="name-row">
@@ -34,6 +34,11 @@
             <button type="button" class="color-swatch" data-color="#FF2E63" style="background:#FF2E63" title="樱桃红"></button>
             <input id="color-custom" type="color" value="#FFE600" title="自定义车身颜色" />
           </div>
+        </div>
+
+        <div class="track-row" id="track-picker-row">
+          <label for="track-select">赛道</label>
+          <select id="track-select" aria-label="选择赛道"></select>
         </div>
 
         <div class="room-actions" id="room-lobby-controls">
@@ -58,24 +63,73 @@
             <button id="btn-leave-room" class="btn btn-mini btn-danger" type="button">退出</button>
           </div>
           <ul class="player-list" id="player-list"></ul>
+
+          <!-- Slim Cup Summary Strip (opens Scheme B centered setup modal) -->
+          <div class="cup-summary-strip" id="cup-summary-strip">
+            <div class="cup-summary-left">
+              <svg class="cup-svg-icon cup-svg-gold" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/>
+                <path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/>
+                <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/>
+                <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
+              </svg>
+              <span class="cup-summary-text" id="cup-summary-text">杯赛: 5轮 · 1圈 · 15s</span>
+            </div>
+            <button id="btn-open-cup-setup" class="btn btn-mini btn-cup-trigger" type="button">配置杯赛</button>
+          </div>
+
+          <!-- Active Cup Live Host Controls -->
+          <div class="cup-live-actions hidden" id="cup-live-actions">
+            <button id="btn-force-end-round" class="btn btn-warn btn-block hidden" type="button">跳过/强制结束本轮</button>
+            <button id="btn-reset-cup" class="btn btn-danger btn-block hidden" type="button">重置/结束杯赛</button>
+          </div>
+
           <button id="btn-start-race" class="btn btn-accent hidden" type="button">
-            3-2-1 同步发车
+            3-2-1 自由同步发车
           </button>
         </div>
       </div>
 
-      <!-- Top-Center: Race Timer, Checkpoints, Shared Ghost Banner & Split Delta -->
+      <!-- Top-Center: Race Timer, Cup Progress, Finish Countdown, Checkpoints, Shared Ghost Banner & Split Delta -->
       <div class="timer-cluster">
+        <div class="cup-progress-badge hidden" id="cup-progress-badge">ROUND 1/5 · LAP 1/1</div>
         <div class="timer-box">
           <div class="lap-timer" id="lap-timer">00:00.000</div>
           <div class="cp-badge" id="cp-badge">CP 0 / 4</div>
           <div class="practice-badge hidden" id="practice-badge">PRACTICE</div>
+        </div>
+        <div class="cup-finish-countdown hidden" id="cup-finish-countdown">
+          <span class="cup-cd-label">FINISH COUNTDOWN</span>
+          <strong class="cup-cd-sec" id="cup-finish-countdown-sec">15.0s</strong>
         </div>
         <div class="shared-ghost-banner hidden" id="shared-ghost-banner">
           <span class="player-dot" id="shared-ghost-dot"></span>
           <span class="shared-ghost-text" id="shared-ghost-text">👻 幽灵: Racer (00:00.000)</span>
           <button id="btn-toggle-shared-ghost" class="btn btn-mini" type="button" title="显示或隐藏该幽灵车">隐藏</button>
           <button id="btn-close-shared-ghost" class="btn btn-mini btn-danger" type="button" title="关闭该幽灵车">✕</button>
+        </div>
+        <div class="input-overlay-row hidden" id="input-overlay-row">
+          <div class="input-pad" id="input-pad-you">
+            <div class="input-pad-head"><span class="input-pad-dot" id="input-dot-you"></span><span id="input-label-you">YOU</span></div>
+            <div class="input-pad-keys">
+              <span class="io-key" data-k="w">W</span>
+              <div class="input-pad-bottom"><span class="io-key" data-k="a">A</span><span class="io-key" data-k="s">S</span><span class="io-key" data-k="d">D</span></div>
+            </div>
+          </div>
+          <div class="input-pad hidden" id="input-pad-pb">
+            <div class="input-pad-head"><span class="input-pad-dot" id="input-dot-pb" style="background:#f5d061"></span><span id="input-label-pb">PB</span></div>
+            <div class="input-pad-keys">
+              <span class="io-key" data-k="w">W</span>
+              <div class="input-pad-bottom"><span class="io-key" data-k="a">A</span><span class="io-key" data-k="s">S</span><span class="io-key" data-k="d">D</span></div>
+            </div>
+          </div>
+          <div class="input-pad hidden" id="input-pad-shared">
+            <div class="input-pad-head"><span class="input-pad-dot" id="input-dot-shared" style="background:#00F5D4"></span><span id="input-label-shared">对手</span></div>
+            <div class="input-pad-keys">
+              <span class="io-key" data-k="w">W</span>
+              <div class="input-pad-bottom"><span class="io-key" data-k="a">A</span><span class="io-key" data-k="s">S</span><span class="io-key" data-k="d">D</span></div>
+            </div>
+          </div>
         </div>
         <div class="split-toast hidden" id="split-toast">+0.000s</div>
       </div>
@@ -97,8 +151,10 @@
           </div>
           <div class="right-divider"></div>
           <div class="keybinds-grid">
+            <button id="btn-toggle-pb-ghost" class="btn btn-mini btn-ghost-toggle" type="button" title="点击显示或隐藏 PB 幽灵车">PB幽灵</button>
             <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 驾驶</span>
             <span class="keybind-right"><kbd>R</kbd> 检查点重置</span>
+            <button id="btn-toggle-input-overlay" class="btn btn-mini btn-ghost-toggle" type="button" title="点击显示或隐藏键位映射">键位映射</button>
             <span><kbd>C</kbd> 视角 · <strong id="cam-label" class="cam-label">跟车</strong></span>
             <span class="keybind-right"><kbd>Backspace</kbd> 重开</span>
           </div>
@@ -202,6 +258,23 @@
         <button id="btn-show-leaderboard" class="btn btn-mini btn-primary" type="button">查看榜单</button>
       </div>
 
+      <!-- Bottom-Center: PB Cinematic Replay Control Bar -->
+      <div class="replay-bar hidden" id="replay-bar">
+        <button id="btn-replay-play" class="btn btn-mini" type="button" title="播放/暂停">⏸</button>
+        <span class="replay-time" id="replay-time">00:00.000 / 00:00.000</span>
+        <input id="replay-seek" class="replay-seek" type="range" min="0" max="1000" value="0" />
+        <div class="replay-btn-group" id="replay-speed-group">
+          <button type="button" class="btn btn-mini replay-pill" data-speed="0.5">0.5x</button>
+          <button type="button" class="btn btn-mini replay-pill active" data-speed="1">1x</button>
+        </div>
+        <div class="replay-btn-group" id="replay-cam-group">
+          <button type="button" class="btn btn-mini replay-pill active" data-cam="chase">跟车</button>
+          <button type="button" class="btn btn-mini replay-pill" data-cam="bumper">车头</button>
+          <button type="button" class="btn btn-mini replay-pill" data-cam="heli">俯瞰</button>
+        </div>
+        <button id="btn-replay-exit" class="btn btn-mini btn-danger" type="button">退出 (Esc)</button>
+      </div>
+
       <!-- Finish Leaderboard Modal -->
       <div class="finish-modal hidden" id="finish-modal">
         <div class="finish-card">
@@ -223,9 +296,191 @@
           </table>
           <div class="finish-actions">
             <button id="btn-restart-lap" class="btn btn-primary" type="button">重跑本圈 (Backspace)</button>
+            <button id="btn-finish-replay" class="btn btn-secondary hidden" type="button">🎬 PB 回放</button>
             <button id="btn-finish-share-ghost" class="btn btn-secondary hidden" type="button">🔗 分享 Ghost</button>
             <button id="btn-finish-sync" class="btn btn-accent hidden" type="button">同步发车</button>
-            <button id="btn-close-finish" class="btn btn-secondary" type="button">关闭</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scheme B: Centered Minimalist Glass Cup Setup Modal -->
+      <div class="finish-modal hidden" id="cup-setup-modal">
+        <div class="cup-setup-card" id="cup-config-panel">
+          <div class="cup-setup-header">
+            <div class="cup-setup-title-group">
+              <div class="cup-setup-icon-box">
+                <svg class="cup-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+                  <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+                  <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+                  <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+                </svg>
+              </div>
+              <div>
+                <div class="cup-setup-title-row">
+                  <h2 class="cup-setup-title">自定义杯赛赛制</h2>
+                  <span class="cup-role-badge" id="cup-role-badge">房主可编辑</span>
+                </div>
+                <p class="cup-setup-sub">配置将实时同步给房间内所有玩家（非房主只读查看）</p>
+              </div>
+            </div>
+            <button id="btn-close-cup-setup" class="cup-close-circle" type="button" aria-label="关闭">✕</button>
+          </div>
+
+          <div class="cup-stepper-grid">
+            <div class="cup-stepper-card">
+              <label for="cup-rounds">总轮次 <span class="cup-hint">(1~20)</span></label>
+              <div class="stepper stepper-lg">
+                <button type="button" class="stepper-btn stepper-btn-lg" id="btn-cup-rounds-dec" aria-label="减少轮次">−</button>
+                <input id="cup-rounds" type="number" min="1" max="20" value="5" />
+                <button type="button" class="stepper-btn stepper-btn-lg" id="btn-cup-rounds-inc" aria-label="增加轮次">+</button>
+              </div>
+            </div>
+            <div class="cup-stepper-card">
+              <label for="cup-laps">每轮圈数 <span class="cup-hint">(1~10)</span></label>
+              <div class="stepper stepper-lg">
+                <button type="button" class="stepper-btn stepper-btn-lg" id="btn-cup-laps-dec" aria-label="减少圈数">−</button>
+                <input id="cup-laps" type="number" min="1" max="10" value="1" />
+                <button type="button" class="stepper-btn stepper-btn-lg" id="btn-cup-laps-inc" aria-label="增加圈数">+</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cup-setup-block">
+            <div class="cup-setup-label-row">
+              <label for="cup-points">名次加分规则 <span class="cup-hint">(逗号分隔，未完赛 DNF = 0)</span></label>
+              <div class="cup-preset-group">
+                <button type="button" class="cup-preset-btn" data-preset="1, 0">经典 1,0</button>
+                <button type="button" class="cup-preset-btn" data-preset="10, 6, 4, 2">F1 10,6,4,2</button>
+              </div>
+            </div>
+            <input id="cup-points" class="cup-points-input" type="text" value="1, 0" placeholder="1, 0" spellcheck="false" autocomplete="off" />
+          </div>
+
+          <div class="cup-setup-block">
+            <div class="cup-setup-label-row">
+              <span>地图轮换</span>
+            </div>
+            <div class="cup-rule-cards" id="cup-rotation-cards">
+              <button type="button" class="cup-rule-card selected" data-rotation="single">
+                <span class="cup-rule-name">单图连赛</span>
+                <span class="cup-rule-desc">保持当前赛道</span>
+              </button>
+              <button type="button" class="cup-rule-card" data-rotation="cycle">
+                <span class="cup-rule-name">顺播 5 图</span>
+                <span class="cup-rule-desc">经典→立交→天际线→极地→峡谷</span>
+              </button>
+              <button type="button" class="cup-rule-card" data-rotation="random">
+                <span class="cup-rule-name">随机轮换</span>
+                <span class="cup-rule-desc">每轮不重复抽图</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cup-setup-block">
+            <div class="cup-setup-label-row">
+              <span>本轮结束判定</span>
+            </div>
+            <div class="cup-rule-cards" id="cup-rule-cards">
+              <button type="button" class="cup-rule-card" data-rule="instant">
+                <span class="cup-rule-icon">
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                </span>
+                <span class="cup-rule-name">首名即停</span>
+                <span class="cup-rule-desc">头名冲线立刻结算</span>
+              </button>
+              <button type="button" class="cup-rule-card selected" data-rule="countdown">
+                <span class="cup-rule-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </span>
+                <span class="cup-rule-name">自定义倒计时</span>
+                <span class="cup-rule-desc">可设 3~120 秒关门</span>
+              </button>
+              <button type="button" class="cup-rule-card" data-rule="wait_all">
+                <span class="cup-rule-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                </span>
+                <span class="cup-rule-name">全员完赛</span>
+                <span class="cup-rule-desc">不限时，房主可跳过</span>
+              </button>
+            </div>
+
+            <div class="cup-countdown-bar" id="cup-countdown-row">
+              <label for="cup-countdown-sec">关门倒计时秒数 <span class="cup-hint">(3 ~ 120 秒)</span></label>
+              <div class="stepper stepper-cd">
+                <button type="button" class="stepper-btn" id="btn-cup-cd-dec" aria-label="减少秒数">−</button>
+                <input id="cup-countdown-sec" type="number" min="3" max="120" value="15" />
+                <button type="button" class="stepper-btn" id="btn-cup-cd-inc" aria-label="增加秒数">+</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cup-setup-footer" id="cup-host-actions">
+            <button id="btn-cup-setup-cancel" class="btn btn-secondary" type="button">稍后开始</button>
+            <button id="btn-start-cup" class="btn btn-sky-cta" type="button">
+              <svg class="btn-svg-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>开始积分赛</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scheme A: Esports Broadcast 5s Round Settlement & Final Podium Modal -->
+      <div class="finish-modal hidden" id="cup-modal">
+        <div class="cup-broadcast-card">
+          <div class="cup-checker-strip"></div>
+
+          <div class="cup-modal-header">
+            <div class="cup-modal-title-wrap">
+              <div class="cup-modal-icon-box" id="cup-modal-icon"></div>
+              <div>
+                <div class="cup-modal-eyebrow" id="cup-modal-eyebrow">ROUND 1 OF 5 · STAGE COMPLETE</div>
+                <h2 class="cup-modal-title" id="cup-modal-title">第 1 轮积分结算</h2>
+              </div>
+            </div>
+
+            <div class="cup-next-timer-box" id="cup-next-timer-box">
+              <span class="cup-next-timer-label">下一轮倒计时</span>
+              <strong class="cup-next-sec" id="cup-next-sec">5.0s</strong>
+            </div>
+
+            <span class="cup-final-pill hidden" id="cup-final-pill">完赛结算</span>
+          </div>
+
+          <div class="cup-instant-alert hidden" id="cup-instant-alert"></div>
+
+          <div class="cup-podium-stage hidden" id="cup-podium"></div>
+
+          <div class="cup-standings-section">
+            <div class="cup-standings-head">
+              <span>#</span>
+              <span>车手</span>
+              <span class="col-right">本轮成绩</span>
+              <span class="col-right">本轮</span>
+              <span class="col-right">总分</span>
+            </div>
+            <div class="cup-rank-list" id="cup-rank-list"></div>
+          </div>
+
+          <div class="cup-next-footer hidden" id="cup-next-footer">
+            <div class="cup-next-footer-row">
+              <span id="cup-next-hint">5 秒后自动进入下一轮...</span>
+              <span class="cup-next-tag">NEXT ROUND</span>
+            </div>
+            <div class="cup-progress-track">
+              <div class="cup-progress-fill" id="cup-next-bar"></div>
+            </div>
+          </div>
+
+          <div class="cup-podium-actions hidden" id="cup-podium-actions">
+            <button id="btn-cup-close-modal" class="btn btn-glass" type="button">关闭</button>
+            <button id="btn-cup-back-free" class="btn btn-cyan-outline hidden" type="button">返回自由联机</button>
+            <button id="btn-cup-play-again" class="btn btn-gold hidden" type="button">
+              <svg class="btn-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
+              </svg>
+              <span>再来一届</span>
+            </button>
           </div>
         </div>
       </div>

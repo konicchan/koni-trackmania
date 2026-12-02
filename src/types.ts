@@ -6,7 +6,23 @@ export interface InputState {
   steer: number;
 }
 
+export const INPUT_MASK_W = 1 << 0;
+export const INPUT_MASK_S = 1 << 1;
+export const INPUT_MASK_A = 1 << 2;
+export const INPUT_MASK_D = 1 << 3;
+
+export function packInputMask(input: InputState): number {
+  return (
+    (input.throttle > 0.1 ? INPUT_MASK_W : 0) |
+    (input.brake > 0.1 ? INPUT_MASK_S : 0) |
+    (input.steer < -0.1 ? INPUT_MASK_A : 0) |
+    (input.steer > 0.1 ? INPUT_MASK_D : 0)
+  );
+}
+
 export type SurfaceType = 'road' | 'curb' | 'boost' | 'wall';
+
+export type TrackEnclosure = 'none' | 'tunnel' | 'dome';
 
 export interface TrackSample {
   pos: THREE.Vector3;
@@ -21,6 +37,8 @@ export interface TrackSample {
   isBoost: boolean;
   hasCurb: boolean;
   hasWall: boolean;
+  enclosure: TrackEnclosure;
+  isLoop: boolean;
 }
 
 export interface CheckpointDef {
@@ -70,6 +88,7 @@ export interface PbGhostData {
   totalTimeMs: number;
   sampleHz: number;
   dataB64: string;
+  inputsB64?: string;
 }
 
 export interface NetPlayerState {
@@ -109,4 +128,100 @@ export interface RoomPlayerInfo {
   finishTimeMs: number | null;
   cpIndex: number;
   progress: number;
+}
+
+export type CupFinishRule = 'instant' | 'countdown' | 'wait_all';
+export type CupMapRotation = 'single' | 'cycle' | 'random';
+
+export interface CupConfig {
+  totalRounds: number;       // 1 ~ 20 (default 5)
+  lapsPerRound: number;      // 1 ~ 10 (default 1)
+  pointsPerRank: number[];   // e.g. [1, 0]; DNF always 0
+  finishRule: CupFinishRule; // 'instant' | 'countdown' | 'wait_all'
+  countdownSeconds: number;  // 3 ~ 120 (default 15), used when finishRule === 'countdown'
+  mapRotation: CupMapRotation; // 'single' | 'cycle' | 'random'
+}
+
+export const DEFAULT_CUP_CONFIG: CupConfig = {
+  totalRounds: 5,
+  lapsPerRound: 1,
+  pointsPerRank: [1, 0],
+  finishRule: 'countdown',
+  countdownSeconds: 15,
+  mapRotation: 'single',
+};
+
+export type CupPhase = 'idle' | 'racing' | 'round_summary' | 'podium';
+
+export interface CupRoundPlayerResult {
+  id: string;
+  name: string;
+  slot: number;
+  color: string;
+  finishTimeMs: number | null;
+  isDnf: boolean;
+  roundRank: number;
+  roundPoints: number;
+  totalPoints: number;
+}
+
+export interface CupState {
+  active: boolean;
+  phase: CupPhase;
+  config: CupConfig;
+  currentRound: number;
+  totals: Record<string, number>;
+  roundResults: CupRoundPlayerResult[];
+  finishCountdownEndsAt: number | null;
+  firstFinisherName: string | null;
+  instantEndedByName: string | null;
+  nextRoundAtEpoch: number | null;
+  nextTrackName?: string | null;
+}
+
+export function parsePointsPerRank(raw: string): number[] {
+  const parts = raw
+    .replace(/，/g, ',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const nums: number[] = [];
+  for (const part of parts) {
+    const n = Math.floor(Number(part));
+    if (Number.isFinite(n) && n >= 0) {
+      nums.push(Math.min(9999, n));
+    }
+  }
+  return nums.length > 0 ? nums : [...DEFAULT_CUP_CONFIG.pointsPerRank];
+}
+
+export function sanitizeCupConfig(input: Partial<CupConfig> | null | undefined): CupConfig {
+  const totalRounds = Math.max(1, Math.min(20, Math.round(Number(input?.totalRounds) || DEFAULT_CUP_CONFIG.totalRounds)));
+  const lapsPerRound = Math.max(1, Math.min(10, Math.round(Number(input?.lapsPerRound) || DEFAULT_CUP_CONFIG.lapsPerRound)));
+  const finishRule: CupFinishRule =
+    input?.finishRule === 'instant' || input?.finishRule === 'countdown' || input?.finishRule === 'wait_all'
+      ? input.finishRule
+      : DEFAULT_CUP_CONFIG.finishRule;
+  const countdownSeconds = Math.max(
+    3,
+    Math.min(120, Math.round(Number(input?.countdownSeconds) || DEFAULT_CUP_CONFIG.countdownSeconds))
+  );
+  const mapRotation: CupMapRotation =
+    input?.mapRotation === 'single' || input?.mapRotation === 'cycle' || input?.mapRotation === 'random'
+      ? input.mapRotation
+      : DEFAULT_CUP_CONFIG.mapRotation;
+  const rawPts = Array.isArray(input?.pointsPerRank) ? input.pointsPerRank : DEFAULT_CUP_CONFIG.pointsPerRank;
+  const pointsPerRank = rawPts
+    .map((v) => Math.floor(Number(v)))
+    .filter((v) => Number.isFinite(v) && v >= 0)
+    .map((v) => Math.min(9999, v));
+
+  return {
+    totalRounds,
+    lapsPerRound,
+    pointsPerRank: pointsPerRank.length > 0 ? pointsPerRank : [...DEFAULT_CUP_CONFIG.pointsPerRank],
+    finishRule,
+    countdownSeconds,
+    mapRotation,
+  };
 }

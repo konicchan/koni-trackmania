@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CarMesh } from '../scene/CarMesh';
 import { PbGhostData } from '../types';
+import { DEFAULT_TRACK_ID, TrackId } from '../track/TrackRegistry';
 import { formatTimeMs } from '../ui/HudManager';
 
 const PB_GHOST_STORAGE_KEY = 'tm_stadium_pb_ghost_v1';
@@ -8,8 +9,7 @@ const SAMPLE_HZ = 30;
 const FLOATS_PER_FRAME = 7; // px, py, pz, qx, qy, qz, qw
 const MAX_FRAMES = SAMPLE_HZ * 300; // cap at 5 minutes
 
-function float32ToBase64(arr: Float32Array): string {
-  const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x4000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -19,31 +19,42 @@ function float32ToBase64(arr: Float32Array): string {
   return btoa(binary);
 }
 
-function base64ToFloat32(b64: string): Float32Array {
+function base64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new Float32Array(bytes.buffer);
+  return bytes;
+}
+
+function float32ToBase64(arr: Float32Array): string {
+  return bytesToBase64(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+}
+
+function base64ToFloat32(b64: string): Float32Array {
+  return new Float32Array(base64ToBytes(b64).buffer);
 }
 
 export class PbGhostRecorder {
   private readonly samples: number[] = [];
+  private readonly inputSamples: number[] = [];
   private stepCounter = 0;
 
   public reset(): void {
     this.samples.length = 0;
+    this.inputSamples.length = 0;
     this.stepCounter = 0;
   }
 
   /**
    * Call once per 120Hz physics step while timer is running.
-   * Captures every 4th step -> exact 30Hz trajectory recording.
+   * Captures every 4th step -> exact 30Hz trajectory + WASD bitmask recording.
    */
-  public tick120Hz(pos: THREE.Vector3, quat: THREE.Quaternion): void {
+  public tick120Hz(pos: THREE.Vector3, quat: THREE.Quaternion, inputMask = 0): void {
     if (this.stepCounter % 4 === 0 && this.samples.length < MAX_FRAMES * FLOATS_PER_FRAME) {
       this.samples.push(pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w);
+      this.inputSamples.push(inputMask & 0x0f);
     }
     this.stepCounter++;
   }
@@ -51,10 +62,12 @@ export class PbGhostRecorder {
   public encode(totalTimeMs: number): PbGhostData | null {
     if (this.samples.length < FLOATS_PER_FRAME * 2) return null;
     const f32 = new Float32Array(this.samples);
+    const u8 = new Uint8Array(this.inputSamples);
     return {
       totalTimeMs: Math.round(totalTimeMs),
       sampleHz: SAMPLE_HZ,
       dataB64: float32ToBase64(f32),
+      inputsB64: bytesToBase64(u8),
     };
   }
 }
@@ -64,7 +77,10 @@ export class PbGhostPlayer {
   private readonly nameplateEl: HTMLDivElement;
   private readonly labelEl: HTMLSpanElement;
 
+  private trackId: TrackId = DEFAULT_TRACK_ID;
   private frames: Float32Array | null = null;
+  private inputs: Uint8Array | null = null;
+  private currentInputMask: number | null = null;
   private frameCount = 0;
   private sampleHz = SAMPLE_HZ;
   private totalTimeMs: number | null = null;
@@ -77,7 +93,8 @@ export class PbGhostPlayer {
   private readonly interpQuat = new THREE.Quaternion();
   private readonly anchor = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, nameplateRoot: HTMLElement) {
+  constructor(scene: THREE.Scene, nameplateRoot: HTMLElement, initialTrackId: TrackId = DEFAULT_TRACK_ID) {
+    this.trackId = initialTrackId;
     this.carMesh = new CarMesh({ color: '#f5d061', isGhost: true, isPbGhost: true });
     this.carMesh.group.visible = false;
     scene.add(this.carMesh.group);
@@ -95,9 +112,28 @@ export class PbGhostPlayer {
     this.loadFromStorage();
   }
 
+  private getStorageKey(): string {
+    return this.trackId === DEFAULT_TRACK_ID
+      ? PB_GHOST_STORAGE_KEY
+      : `${PB_GHOST_STORAGE_KEY}_${this.trackId}`;
+  }
+
+  public setTrack(trackId: TrackId): void {
+    this.trackId = trackId;
+    this.frames = null;
+    this.inputs = null;
+    this.currentInputMask = null;
+    this.frameCount = 0;
+    this.totalTimeMs = null;
+    this.carMesh.group.visible = false;
+    this.nameplateEl.style.display = 'none';
+    this.labelEl.textContent = 'PB // --:--.---';
+    this.loadFromStorage();
+  }
+
   public loadFromStorage(): boolean {
     try {
-      const raw = localStorage.getItem(PB_GHOST_STORAGE_KEY);
+      const raw = localStorage.getItem(this.getStorageKey());
       if (!raw) return false;
       const parsed = JSON.parse(raw) as PbGhostData;
       if (!parsed || typeof parsed.dataB64 !== 'string' || !Number.isFinite(parsed.totalTimeMs)) {
@@ -111,7 +147,7 @@ export class PbGhostPlayer {
 
   public saveAndLoad(data: PbGhostData): void {
     try {
-      localStorage.setItem(PB_GHOST_STORAGE_KEY, JSON.stringify(data));
+      localStorage.setItem(this.getStorageKey(), JSON.stringify(data));
     } catch {
       // Ignore quota errors cleanly
     }
@@ -124,6 +160,10 @@ export class PbGhostPlayer {
       const count = Math.floor(decoded.length / FLOATS_PER_FRAME);
       if (count < 2) return false;
       this.frames = decoded;
+      this.inputs = typeof data.inputsB64 === 'string' && data.inputsB64.length > 0
+        ? base64ToBytes(data.inputsB64)
+        : null;
+      this.currentInputMask = null;
       this.frameCount = count;
       this.sampleHz = data.sampleHz || SAMPLE_HZ;
       this.totalTimeMs = data.totalTimeMs;
@@ -138,28 +178,41 @@ export class PbGhostPlayer {
     return this.frames !== null && this.frameCount >= 2;
   }
 
+  public hasInputRecording(): boolean {
+    return this.inputs !== null && this.inputs.length >= 2;
+  }
+
+  public getCurrentInputMask(): number | null {
+    return this.currentInputMask;
+  }
+
   public getTotalTimeMs(): number | null {
     return this.totalTimeMs;
   }
 
-  public getRawRecording(): { frames: Float32Array; sampleHz: number; totalTimeMs: number } | null {
+  public getRawRecording(): {
+    frames: Float32Array;
+    inputs: Uint8Array | null;
+    sampleHz: number;
+    totalTimeMs: number;
+  } | null {
     if (!this.frames || this.frameCount < 2 || this.totalTimeMs === null) return null;
     return {
       frames: this.frames,
+      inputs: this.inputs,
       sampleHz: this.sampleHz,
       totalTimeMs: this.totalTimeMs,
     };
   }
 
-  public update(dt: number, lapTimeMs: number, camera: THREE.PerspectiveCamera, visible: boolean): void {
-    if (!visible || !this.frames || this.frameCount < 2) {
-      this.carMesh.group.visible = false;
-      this.nameplateEl.style.display = 'none';
-      return;
-    }
-
+  public sampleAtTime(
+    timeMs: number,
+    outPos: THREE.Vector3,
+    outQuat: THREE.Quaternion
+  ): { speedMs: number; inputMask: number | null; finished: boolean } | null {
+    if (!this.frames || this.frameCount < 2) return null;
     const f = this.frames;
-    const frameFloat = Math.max(0, (lapTimeMs / 1000) * this.sampleHz);
+    const frameFloat = Math.max(0, (timeMs / 1000) * this.sampleHz);
     const idx0 = Math.min(this.frameCount - 1, Math.floor(frameFloat));
     const idx1 = Math.min(this.frameCount - 1, idx0 + 1);
     const frac = idx0 === idx1 ? 0 : frameFloat - idx0;
@@ -169,18 +222,62 @@ export class PbGhostPlayer {
 
     this.posA.set(f[o0], f[o0 + 1], f[o0 + 2]);
     this.posB.set(f[o1], f[o1 + 1], f[o1 + 2]);
-    this.interpPos.lerpVectors(this.posA, this.posB, frac);
+    outPos.lerpVectors(this.posA, this.posB, frac);
 
     this.quatA.set(f[o0 + 3], f[o0 + 4], f[o0 + 5], f[o0 + 6]).normalize();
     this.quatB.set(f[o1 + 3], f[o1 + 4], f[o1 + 5], f[o1 + 6]).normalize();
-    this.interpQuat.slerpQuaternions(this.quatA, this.quatB, frac);
+    outQuat.slerpQuaternions(this.quatA, this.quatB, frac);
+
+    const speedMs = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * this.sampleHz;
+    let inputMask: number | null = this.inputs && idx0 < this.inputs.length ? this.inputs[idx0] : null;
+
+    // Fallback inference for legacy PB Ghosts recorded before v2 input bitmasks
+    if (inputMask === null && idx1 > idx0) {
+      let inferred = 0;
+      const prevIdx = Math.max(0, idx0 - 1);
+      const pPrev = new THREE.Vector3(
+        f[prevIdx * FLOATS_PER_FRAME],
+        f[prevIdx * FLOATS_PER_FRAME + 1],
+        f[prevIdx * FLOATS_PER_FRAME + 2]
+      );
+      const prevSpeed = idx0 > prevIdx ? this.posA.distanceTo(pPrev) * this.sampleHz : speedMs;
+      const accel = (speedMs - prevSpeed) * this.sampleHz;
+      if (speedMs > 2 && accel > -6) inferred |= 1; // W
+      if (accel < -10) inferred |= 2; // S
+
+      const fwdA = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatA);
+      const fwdB = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatB);
+      const upA = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quatA);
+      const crossY = new THREE.Vector3().crossVectors(fwdA, fwdB).dot(upA);
+      if (crossY > 0.008) inferred |= 4; // A (left)
+      else if (crossY < -0.008) inferred |= 8; // D (right)
+      inputMask = inferred;
+    }
+
+    return {
+      speedMs,
+      inputMask,
+      finished: idx0 >= this.frameCount - 1,
+    };
+  }
+
+  public update(dt: number, lapTimeMs: number, camera: THREE.PerspectiveCamera, visible: boolean): void {
+    if (!visible || !this.frames || this.frameCount < 2) {
+      this.carMesh.group.visible = false;
+      this.nameplateEl.style.display = 'none';
+      this.currentInputMask = null;
+      return;
+    }
+
+    const sampled = this.sampleAtTime(lapTimeMs, this.interpPos, this.interpQuat);
+    if (!sampled) return;
+    this.currentInputMask = sampled.inputMask;
 
     this.carMesh.group.visible = true;
     this.carMesh.group.position.copy(this.interpPos);
     this.carMesh.group.quaternion.copy(this.interpQuat);
 
-    const estSpeed = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * this.sampleHz;
-    this.carMesh.updateVisuals(dt, estSpeed, 0, [0.22, 0.22, 0.22, 0.22], false, estSpeed > 78);
+    this.carMesh.updateVisuals(dt, sampled.speedMs, 0, [0.22, 0.22, 0.22, 0.22], false, sampled.speedMs > 78);
 
     // Project nameplate to screen space
     this.anchor.copy(this.interpPos).add(new THREE.Vector3(0, 1.95, 0));

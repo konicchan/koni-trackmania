@@ -1,185 +1,95 @@
 import * as THREE from 'three';
-import { CheckpointDef, TrackSample } from '../types';
+import { CheckpointDef, TrackEnclosure, TrackSample } from '../types';
+import {
+  CheckpointMarkerSpec,
+  DEFAULT_TRACK_ID,
+  getTrackDefinition,
+  HelixLoopSpec,
+  TrackControlNode,
+  TrackId,
+  TrackSectionSegment,
+  TrackTheme,
+} from './TrackRegistry';
 
-interface ControlNode {
-  pos: [number, number, number];
-  halfWidth: number;
-  bankDeg: number;
-  hasCurb?: boolean;
-  hasWall?: boolean;
-}
-
-interface SectionConfig {
-  nodes: ControlNode[];
-  boostRanges: [number, number][]; // normalized [tStart, tEnd]
-  checkpointTs: { t: number; index: number; isStart?: boolean; isFinish?: boolean }[];
+export interface JumpGapDef {
+  takeoffPos: THREE.Vector3;
+  landingPos: THREE.Vector3;
+  tangent: THREE.Vector3;
 }
 
 export class StadiumTrack {
+  public readonly id: TrackId;
+  public readonly name: string;
+  public readonly theme: TrackTheme;
   public readonly samples: TrackSample[] = [];
   public readonly sectionSampleRanges: [number, number][] = [];
   public readonly checkpoints: CheckpointDef[] = [];
   public readonly totalLength: number;
   public readonly startSpawn: { pos: THREE.Vector3; tangent: THREE.Vector3; up: THREE.Vector3 };
+  public readonly jumpGaps: JumpGapDef[] = [];
   public readonly jumpGap = {
     takeoffPos: new THREE.Vector3(),
     landingPos: new THREE.Vector3(),
   };
 
-  constructor() {
-    const sections = this.buildSectionConfigs();
+  constructor(trackId: TrackId = DEFAULT_TRACK_ID) {
+    const def = getTrackDefinition(trackId);
+    this.id = def.id;
+    this.name = def.name;
+    this.theme = def.theme;
+
     let sAccum = 0;
 
-    sections.forEach((sec, sectionIdx) => {
-      const points = sec.nodes.map((n) => new THREE.Vector3(n.pos[0], n.pos[1], n.pos[2]));
-      const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.5);
-      const curveLen = curve.getLength();
+    def.sections.forEach((sec, sectionIdx) => {
+      const segments: TrackSectionSegment[] =
+        sec.segments && sec.segments.length > 0
+          ? sec.segments
+          : [
+              {
+                kind: 'spline',
+                nodes: sec.nodes ?? [],
+                boostRanges: sec.boostRanges ?? [],
+                checkpointTs: sec.checkpointTs ?? [],
+                tunnelRanges: sec.tunnelRanges ?? [],
+                domeRanges: sec.domeRanges ?? [],
+              },
+            ];
 
-      // Precompute cumulative arc-length table for smooth parameter lookup
-      const preSamples = 600;
-      const arcTs = new Float64Array(preSamples + 1);
-      const arcLs = new Float64Array(preSamples + 1);
-      let prevP = curve.getPoint(0);
-      arcTs[0] = 0;
-      arcLs[0] = 0;
-      for (let i = 1; i <= preSamples; i++) {
-        const t = i / preSamples;
-        const p = curve.getPoint(t);
-        arcTs[i] = t;
-        arcLs[i] = arcLs[i - 1] + p.distanceTo(prevP);
-        prevP = p;
-      }
-      const totalSecLen = arcLs[preSamples];
+      const sectionStartIdx = this.samples.length;
+      let sLocalAccum = 0;
 
-      const mapDistanceToT = (dist: number): number => {
-        if (dist <= 0) return 0;
-        if (dist >= totalSecLen) return 1;
-        let lo = 0;
-        let hi = preSamples;
-        while (lo + 1 < hi) {
-          const mid = (lo + hi) >> 1;
-          if (arcLs[mid] <= dist) lo = mid;
-          else hi = mid;
-        }
-        const span = arcLs[hi] - arcLs[lo];
-        const alpha = span > 1e-6 ? (dist - arcLs[lo]) / span : 0;
-        return arcTs[lo] + alpha * (arcTs[hi] - arcTs[lo]);
-      };
-
-      // Estimate node t-positions using closest distance along curve
-      const nodeTs: number[] = sec.nodes.map((node, idx) => {
-        if (idx === 0) return 0;
-        if (idx === sec.nodes.length - 1) return 1;
-        const target = new THREE.Vector3(...node.pos);
-        let bestT = idx / (sec.nodes.length - 1);
-        let bestDist = Infinity;
-        for (let k = 0; k <= 300; k++) {
-          const t = k / 300;
-          const d = curve.getPoint(t).distanceToSquared(target);
-          if (d < bestDist) {
-            bestDist = d;
-            bestT = t;
+      segments.forEach((seg, segIdx) => {
+        if (seg.kind === 'spline') {
+          const addedLen = this.appendSplineSegment(
+            seg.nodes,
+            seg.boostRanges ?? [],
+            seg.checkpointTs ?? [],
+            seg.tunnelRanges ?? [],
+            seg.domeRanges ?? [],
+            sectionIdx,
+            sLocalAccum,
+            sAccum,
+            segIdx > 0
+          );
+          sLocalAccum += addedLen;
+        } else if (seg.kind === 'helix_loop') {
+          const entrySample = this.samples[this.samples.length - 1];
+          if (entrySample) {
+            const addedLen = this.appendHelixLoopSegment(
+              seg.loop,
+              entrySample,
+              sectionIdx,
+              sLocalAccum,
+              sAccum
+            );
+            sLocalAccum += addedLen;
           }
         }
-        return bestT;
       });
 
-      const interpolateAttr = (t: number) => {
-        let seg = 0;
-        for (let i = 0; i < nodeTs.length - 1; i++) {
-          if (t >= nodeTs[i] && t <= nodeTs[i + 1]) {
-            seg = i;
-            break;
-          }
-          if (t > nodeTs[i + 1]) seg = i + 1;
-        }
-        const a = sec.nodes[seg];
-        const b = sec.nodes[Math.min(seg + 1, sec.nodes.length - 1)];
-        const t0 = nodeTs[seg];
-        const t1 = nodeTs[Math.min(seg + 1, sec.nodes.length - 1)];
-        const rawAlpha = t1 - t0 > 1e-5 ? THREE.MathUtils.clamp((t - t0) / (t1 - t0), 0, 1) : 0;
-        // Smoothstep for C1 transitions on width & bank
-        const alpha = rawAlpha * rawAlpha * (3 - 2 * rawAlpha);
-
-        const halfWidth = THREE.MathUtils.lerp(a.halfWidth, b.halfWidth, alpha);
-        const bankAngle = THREE.MathUtils.degToRad(THREE.MathUtils.lerp(a.bankDeg, b.bankDeg, alpha));
-        const hasCurb = Boolean(rawAlpha < 0.5 ? a.hasCurb : b.hasCurb);
-        const hasWall = Boolean(rawAlpha < 0.5 ? (a.hasWall ?? true) : (b.hasWall ?? true));
-        return { halfWidth, bankAngle, hasCurb, hasWall };
-      };
-
-      const step = 2.0;
-      const count = Math.max(20, Math.round(curveLen / step));
-      const startSampleIdx = this.samples.length;
-
-      for (let i = 0; i <= count; i++) {
-        const sLocal = (i / count) * totalSecLen;
-        const t = mapDistanceToT(sLocal);
-        const pos = curve.getPoint(t);
-        const tangent = curve.getTangent(t).normalize();
-        const { halfWidth, bankAngle, hasCurb, hasWall } = interpolateAttr(t);
-
-        const worldUp = new THREE.Vector3(0, 1, 0);
-        const flatRight = new THREE.Vector3().crossVectors(tangent, worldUp);
-        if (flatRight.lengthSq() < 1e-6) {
-          flatRight.set(1, 0, 0);
-        } else {
-          flatRight.normalize();
-        }
-        const flatUp = new THREE.Vector3().crossVectors(flatRight, tangent).normalize();
-
-        const cosB = Math.cos(bankAngle);
-        const sinB = Math.sin(bankAngle);
-        const right = new THREE.Vector3()
-          .addScaledVector(flatRight, cosB)
-          .addScaledVector(flatUp, sinB)
-          .normalize();
-        const up = new THREE.Vector3()
-          .addScaledVector(flatUp, cosB)
-          .addScaledVector(flatRight, -sinB)
-          .normalize();
-
-        const isBoost = sec.boostRanges.some(([b0, b1]) => t >= b0 && t <= b1);
-
-        this.samples.push({
-          pos,
-          tangent,
-          right,
-          up,
-          halfWidth,
-          bankAngle,
-          s: sLocal,
-          sTotal: sAccum + sLocal,
-          sectionIdx,
-          isBoost,
-          hasCurb,
-          hasWall,
-        });
-      }
-
-      const endSampleIdx = this.samples.length - 1;
-      this.sectionSampleRanges.push([startSampleIdx, endSampleIdx]);
-
-      // Register checkpoints defined in this section
-      for (const cp of sec.checkpointTs) {
-        const targetIdx = Math.round(
-          THREE.MathUtils.lerp(startSampleIdx, endSampleIdx, THREE.MathUtils.clamp(cp.t, 0, 1))
-        );
-        const smp = this.samples[targetIdx];
-        this.checkpoints.push({
-          index: cp.index,
-          pos: smp.pos.clone(),
-          tangent: smp.tangent.clone(),
-          up: smp.up.clone(),
-          right: smp.right.clone(),
-          halfWidth: smp.halfWidth,
-          sTotal: smp.sTotal,
-          isStart: cp.isStart,
-          isFinish: cp.isFinish,
-        });
-      }
-
-      sAccum += totalSecLen;
+      const sectionEndIdx = this.samples.length - 1;
+      this.sectionSampleRanges.push([sectionStartIdx, sectionEndIdx]);
+      sAccum += sLocalAccum;
     });
 
     this.totalLength = sAccum;
@@ -192,89 +102,261 @@ export class StadiumTrack {
       up: startCp.up.clone(),
     };
 
-    const sec0End = this.samples[this.sectionSampleRanges[0][1]];
-    const sec1Start = this.samples[this.sectionSampleRanges[1][0]];
-    this.jumpGap.takeoffPos.copy(sec0End.pos);
-    this.jumpGap.landingPos.copy(sec1Start.pos);
+    for (let i = 0; i < this.sectionSampleRanges.length - 1; i++) {
+      const secEnd = this.samples[this.sectionSampleRanges[i][1]];
+      const nextStart = this.samples[this.sectionSampleRanges[i + 1][0]];
+      this.jumpGaps.push({
+        takeoffPos: secEnd.pos.clone(),
+        landingPos: nextStart.pos.clone(),
+        tangent: secEnd.tangent.clone(),
+      });
+    }
+
+    if (this.jumpGaps.length > 0) {
+      this.jumpGap.takeoffPos.copy(this.jumpGaps[0].takeoffPos);
+      this.jumpGap.landingPos.copy(this.jumpGaps[0].landingPos);
+    }
   }
 
-  private buildSectionConfigs(): SectionConfig[] {
-    // Section 0: Start Gantry -> Sweeping Right (CP1) -> Red/White Curb Tech Hairpin -> Chicane (CP2) -> Boost #2 + Jump Takeoff
-    const section0: SectionConfig = {
-      nodes: [
-        { pos: [0, 20, 12], halfWidth: 8.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [0, 20, -40], halfWidth: 8.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [0, 20, -110], halfWidth: 8.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [0, 20, -180], halfWidth: 8.5, bankDeg: 0, hasCurb: true, hasWall: true },
-        { pos: [20, 21, -255], halfWidth: 9.0, bankDeg: -8, hasCurb: true, hasWall: true },
-        { pos: [75, 22.5, -330], halfWidth: 9.2, bankDeg: -10, hasCurb: true, hasWall: true },
-        { pos: [148, 24, -362], halfWidth: 9.2, bankDeg: -4, hasCurb: true, hasWall: true },
-        // Red/White Curb Tech Hairpin Left
-        { pos: [218, 24, -360], halfWidth: 9.5, bankDeg: 4, hasCurb: true, hasWall: true },
-        { pos: [268, 24, -320], halfWidth: 9.5, bankDeg: 6, hasCurb: true, hasWall: true },
-        { pos: [268, 24, -255], halfWidth: 9.5, bankDeg: 6, hasCurb: true, hasWall: true },
-        { pos: [208, 24, -225], halfWidth: 9.0, bankDeg: 3, hasCurb: true, hasWall: true },
-        { pos: [115, 24, -225], halfWidth: 8.8, bankDeg: 0, hasCurb: true, hasWall: true },
-        // S-Chicane West
-        { pos: [40, 24.5, -238], halfWidth: 8.8, bankDeg: 4, hasCurb: true, hasWall: true },
-        { pos: [-50, 26, -295], halfWidth: 8.8, bankDeg: -5, hasCurb: true, hasWall: true },
-        { pos: [-135, 28, -365], halfWidth: 8.8, bankDeg: 5, hasCurb: true, hasWall: true },
-        { pos: [-180, 30, -445], halfWidth: 9.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        // Boost #2 + Jump Takeoff Ramp (continuous guardrails all the way to lip)
-        { pos: [-180, 30, -535], halfWidth: 9.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 31.5, -585], halfWidth: 10.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 36.5, -625], halfWidth: 10.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 44.0, -660], halfWidth: 11.0, bankDeg: 0, hasCurb: false, hasWall: true },
-      ],
-      boostRanges: [
-        [0.068, 0.115], // Start straight Boost Pad #1
-        [0.872, 0.925], // Jump approach Boost Pad #2 (dead-straight on x=-180)
-      ],
-      checkpointTs: [
-        { t: 0.015, index: 0, isStart: true },
-        { t: 0.275, index: 1 }, // Exiting sweeping right before hairpin
-        { t: 0.855, index: 2 }, // Dead-straight on x=-180 boost approach before jump
-      ],
+  private appendSplineSegment(
+    nodes: TrackControlNode[],
+    boostRanges: [number, number][],
+    checkpointTs: CheckpointMarkerSpec[],
+    tunnelRanges: [number, number][],
+    domeRanges: [number, number][],
+    sectionIdx: number,
+    sLocalOffset: number,
+    sAccumSectionBase: number,
+    skipFirstSample: boolean
+  ): number {
+    const points = nodes.map((n) => new THREE.Vector3(n.pos[0], n.pos[1], n.pos[2]));
+    const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.5);
+    const curveLen = curve.getLength();
+
+    // Precompute cumulative arc-length table for smooth parameter lookup
+    const preSamples = 600;
+    const arcTs = new Float64Array(preSamples + 1);
+    const arcLs = new Float64Array(preSamples + 1);
+    let prevP = curve.getPoint(0);
+    arcTs[0] = 0;
+    arcLs[0] = 0;
+    for (let i = 1; i <= preSamples; i++) {
+      const t = i / preSamples;
+      const p = curve.getPoint(t);
+      arcTs[i] = t;
+      arcLs[i] = arcLs[i - 1] + p.distanceTo(prevP);
+      prevP = p;
+    }
+    const totalSegLen = arcLs[preSamples];
+
+    const mapDistanceToT = (dist: number): number => {
+      if (dist <= 0) return 0;
+      if (dist >= totalSegLen) return 1;
+      let lo = 0;
+      let hi = preSamples;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arcLs[mid] <= dist) lo = mid;
+        else hi = mid;
+      }
+      const span = arcLs[hi] - arcLs[lo];
+      const alpha = span > 1e-6 ? (dist - arcLs[lo]) / span : 0;
+      return arcTs[lo] + alpha * (arcTs[hi] - arcTs[lo]);
     };
 
-    // Section 1: Wide Catch Landing Ramp (CP3) -> 180° Banked Bowl -> Fast Descent (CP4) -> Final Sweeper + Boost #4 -> Finish
-    const section1: SectionConfig = {
-      nodes: [
-        { pos: [-180, 40.0, -715], halfWidth: 15.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 31.0, -775], halfWidth: 15.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 22.0, -835], halfWidth: 14.5, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 15.0, -895], halfWidth: 13.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [-180, 12.0, -965], halfWidth: 10.5, bankDeg: -8, hasCurb: true, hasWall: true },
-        // Giant 180° Banked Right Bowl (-28 deg inward bank)
-        { pos: [-150, 14.5, -1080], halfWidth: 11.0, bankDeg: -24, hasCurb: true, hasWall: true },
-        { pos: [-75, 19.0, -1180], halfWidth: 11.5, bankDeg: -28, hasCurb: true, hasWall: true },
-        { pos: [35, 19.0, -1190], halfWidth: 11.5, bankDeg: -28, hasCurb: true, hasWall: true },
-        { pos: [125, 16.0, -1130], halfWidth: 11.0, bankDeg: -22, hasCurb: true, hasWall: true },
-        { pos: [165, 15.0, -1025], halfWidth: 10.0, bankDeg: -8, hasCurb: true, hasWall: true },
-        // Fast East Corridor + Boost #3
-        { pos: [185, 16.0, -900], halfWidth: 9.2, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [265, 17.5, -750], halfWidth: 9.2, bankDeg: -4, hasCurb: true, hasWall: true },
-        { pos: [355, 19.0, -570], halfWidth: 9.2, bankDeg: -4, hasCurb: true, hasWall: true },
-        { pos: [375, 20.0, -370], halfWidth: 9.2, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [365, 20.5, -180], halfWidth: 9.4, bankDeg: -10, hasCurb: true, hasWall: true },
-        // Final Sweeper + Boost #4 -> Finish Arch
-        { pos: [305, 21, -72], halfWidth: 9.5, bankDeg: -12, hasCurb: true, hasWall: true },
-        { pos: [215, 20, -35], halfWidth: 9.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [125, 20, -35], halfWidth: 9.0, bankDeg: 0, hasCurb: false, hasWall: true },
-        { pos: [55, 20, -35], halfWidth: 9.0, bankDeg: 0, hasCurb: false, hasWall: true },
-      ],
-      boostRanges: [
-        [0.54, 0.595], // East corridor Boost Pad #3
-        [0.83, 0.88],  // Final sprint Boost Pad #4
-      ],
-      checkpointTs: [
-        { t: 0.19, index: 3 },               // Bottom of catch landing ramp entering banked bowl
-        { t: 0.65, index: 4 },               // Fast east corridor after Boost #3
-        { t: 0.93, index: 5, isFinish: true }, // Finish Arch
-      ],
+    // Estimate node t-positions using closest distance along curve
+    const nodeTs: number[] = nodes.map((node, idx) => {
+      if (idx === 0) return 0;
+      if (idx === nodes.length - 1) return 1;
+      const target = new THREE.Vector3(...node.pos);
+      let bestT = idx / (nodes.length - 1);
+      let bestDist = Infinity;
+      for (let k = 0; k <= 300; k++) {
+        const t = k / 300;
+        const d = curve.getPoint(t).distanceToSquared(target);
+        if (d < bestDist) {
+          bestDist = d;
+          bestT = t;
+        }
+      }
+      return bestT;
+    });
+
+    const interpolateAttr = (t: number) => {
+      let seg = 0;
+      for (let i = 0; i < nodeTs.length - 1; i++) {
+        if (t >= nodeTs[i] && t <= nodeTs[i + 1]) {
+          seg = i;
+          break;
+        }
+        if (t > nodeTs[i + 1]) seg = i + 1;
+      }
+      const a = nodes[seg];
+      const b = nodes[Math.min(seg + 1, nodes.length - 1)];
+      const t0 = nodeTs[seg];
+      const t1 = nodeTs[Math.min(seg + 1, nodes.length - 1)];
+      const rawAlpha = t1 - t0 > 1e-5 ? THREE.MathUtils.clamp((t - t0) / (t1 - t0), 0, 1) : 0;
+      // Smoothstep for C1 transitions on width & bank
+      const alpha = rawAlpha * rawAlpha * (3 - 2 * rawAlpha);
+
+      const halfWidth = THREE.MathUtils.lerp(a.halfWidth, b.halfWidth, alpha);
+      const bankAngle = THREE.MathUtils.degToRad(THREE.MathUtils.lerp(a.bankDeg, b.bankDeg, alpha));
+      const hasCurb = Boolean(rawAlpha < 0.5 ? a.hasCurb : b.hasCurb);
+      const hasWall = Boolean(rawAlpha < 0.5 ? (a.hasWall ?? true) : (b.hasWall ?? true));
+      return { halfWidth, bankAngle, hasCurb, hasWall };
     };
 
-    return [section0, section1];
+    const step = 2.0;
+    const count = Math.max(20, Math.round(curveLen / step));
+    const segStartIdx = skipFirstSample ? Math.max(0, this.samples.length - 1) : this.samples.length;
+    const iStart = skipFirstSample ? 1 : 0;
+
+    for (let i = iStart; i <= count; i++) {
+      const sSeg = (i / count) * totalSegLen;
+      const t = mapDistanceToT(sSeg);
+      const pos = curve.getPoint(t);
+      const tangent = curve.getTangent(t).normalize();
+      const { halfWidth, bankAngle, hasCurb, hasWall } = interpolateAttr(t);
+
+      const worldUp = new THREE.Vector3(0, 1, 0);
+      const flatRight = new THREE.Vector3().crossVectors(tangent, worldUp);
+      if (flatRight.lengthSq() < 1e-6) {
+        flatRight.set(1, 0, 0);
+      } else {
+        flatRight.normalize();
+      }
+      const flatUp = new THREE.Vector3().crossVectors(flatRight, tangent).normalize();
+
+      const cosB = Math.cos(bankAngle);
+      const sinB = Math.sin(bankAngle);
+      const right = new THREE.Vector3()
+        .addScaledVector(flatRight, cosB)
+        .addScaledVector(flatUp, sinB)
+        .normalize();
+      const up = new THREE.Vector3()
+        .addScaledVector(flatUp, cosB)
+        .addScaledVector(flatRight, -sinB)
+        .normalize();
+
+      const isBoost = boostRanges.some(([b0, b1]) => t >= b0 && t <= b1);
+      const isTunnel = tunnelRanges.some(([r0, r1]) => t >= r0 && t <= r1);
+      const isDome = !isTunnel && domeRanges.some(([r0, r1]) => t >= r0 && t <= r1);
+      const enclosure: TrackEnclosure = isTunnel ? 'tunnel' : isDome ? 'dome' : 'none';
+      const sLocal = sLocalOffset + sSeg;
+
+      this.samples.push({
+        pos,
+        tangent,
+        right,
+        up,
+        halfWidth,
+        bankAngle,
+        s: sLocal,
+        sTotal: sAccumSectionBase + sLocal,
+        sectionIdx,
+        isBoost,
+        hasCurb,
+        hasWall,
+        enclosure,
+        isLoop: false,
+      });
+    }
+
+    const segEndIdx = this.samples.length - 1;
+
+    for (const cp of checkpointTs) {
+      const targetIdx = Math.round(
+        THREE.MathUtils.lerp(segStartIdx, segEndIdx, THREE.MathUtils.clamp(cp.t, 0, 1))
+      );
+      const smp = this.samples[targetIdx];
+      this.checkpoints.push({
+        index: cp.index,
+        pos: smp.pos.clone(),
+        tangent: smp.tangent.clone(),
+        up: smp.up.clone(),
+        right: smp.right.clone(),
+        halfWidth: smp.halfWidth,
+        sTotal: smp.sTotal,
+        isStart: cp.isStart,
+        isFinish: cp.isFinish,
+      });
+    }
+
+    return totalSegLen;
+  }
+
+  private appendHelixLoopSegment(
+    loop: HelixLoopSpec,
+    entrySample: TrackSample,
+    sectionIdx: number,
+    sLocalOffset: number,
+    sAccumSectionBase: number
+  ): number {
+    const entryPos = entrySample.pos.clone();
+    const fwd = entrySample.tangent.clone().setY(0).normalize();
+    const worldUp = new THREE.Vector3(0, 1, 0);
+    const rightBase = new THREE.Vector3().crossVectors(fwd, worldUp).normalize();
+
+    const R = loop.radius;
+    const shift = loop.lateralShift;
+    const count = Math.max(80, Math.round((2 * Math.PI * R) / 1.6));
+
+    let prevPos = entryPos.clone();
+    let sSeg = 0;
+
+    for (let i = 1; i <= count; i++) {
+      const u = i / count;
+      const theta = u * Math.PI * 2;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+
+      // Quintic smoothstep: zero 1st & 2nd lateral derivatives at loop entry and exit
+      const smooth = u * u * u * (10 + u * (-15 + 6 * u));
+      const dSmoothDu = 30 * u * u * (1 - u) * (1 - u);
+
+      const pos = entryPos
+        .clone()
+        .addScaledVector(fwd, R * sinT)
+        .addScaledVector(worldUp, R * (1 - cosT))
+        .addScaledVector(rightBase, shift * smooth);
+
+      const dPos = new THREE.Vector3()
+        .addScaledVector(fwd, R * cosT)
+        .addScaledVector(worldUp, R * sinT)
+        .addScaledVector(rightBase, (shift * dSmoothDu) / (2 * Math.PI));
+      const tangent = dPos.normalize();
+
+      const radialUp = new THREE.Vector3()
+        .addScaledVector(worldUp, cosT)
+        .addScaledVector(fwd, -sinT)
+        .normalize();
+
+      const right = new THREE.Vector3().crossVectors(tangent, radialUp).normalize();
+      const up = new THREE.Vector3().crossVectors(right, tangent).normalize();
+
+      sSeg += pos.distanceTo(prevPos);
+      prevPos = pos;
+
+      const sLocal = sLocalOffset + sSeg;
+      this.samples.push({
+        pos,
+        tangent,
+        right,
+        up,
+        halfWidth: loop.halfWidth,
+        bankAngle: 0,
+        s: sLocal,
+        sTotal: sAccumSectionBase + sLocal,
+        sectionIdx,
+        isBoost: false,
+        hasCurb: false,
+        hasWall: loop.hasWall ?? true,
+        enclosure: 'none',
+        isLoop: true,
+      });
+    }
+
+    return sSeg;
   }
 
   /**

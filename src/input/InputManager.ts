@@ -28,7 +28,7 @@ export class InputManager {
     const active = document.activeElement;
     if (!active) return false;
     const tag = active.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || (active as HTMLElement).isContentEditable;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active as HTMLElement).isContentEditable;
   }
 
   private triggerFirstInteraction(): void {

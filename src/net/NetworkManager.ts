@@ -1,5 +1,15 @@
 import Peer, { DataConnection, PeerConnectOption, PeerJSOption } from 'peerjs';
-import { NetPlayerState, RoomPlayerInfo, SLOT_COLORS } from '../types';
+import {
+  CupConfig,
+  CupRoundPlayerResult,
+  CupState,
+  DEFAULT_CUP_CONFIG,
+  NetPlayerState,
+  RoomPlayerInfo,
+  sanitizeCupConfig,
+  SLOT_COLORS,
+} from '../types';
+import { DEFAULT_TRACK_ID, getTrackPreset, isValidTrackId, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
 
 const ROOM_PREFIX = 'tm-stadium-room-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -7,6 +17,7 @@ const MAX_PLAYERS = 4;
 const HEARTBEAT_INTERVAL_MS = 1500;
 const PEER_TIMEOUT_MS = 4000;
 const JOIN_TIMEOUT_MS = 15000; // 15s cross-continent (e.g. Europe <-> China) signaling & ICE handshake window
+const CUP_ROUND_SUMMARY_MS = 5000; // 5s stage standings display between cup rounds
 
 // Metered TURN/TURNS relay servers for reliable cross-continent & symmetric NAT fallback
 export const CUSTOM_TURN_SERVERS: RTCIceServer[] = [
@@ -55,6 +66,22 @@ type CtrlMessage =
   | { type: 'roster'; players: RoomPlayerInfo[]; hostId: string }
   | { type: 'countdown'; startAtEpoch: number }
   | { type: 'finish'; id: string; finishTimeMs: number }
+  | { type: 'cup_config'; config: CupConfig }
+  | { type: 'cup_sync'; state: CupState }
+  | { type: 'cup_start_round'; config: CupConfig; round: number; totals: Record<string, number>; startAtEpoch: number; trackId?: TrackId }
+  | { type: 'cup_finish_countdown'; round: number; endsAtEpoch: number; firstFinisherName: string }
+  | {
+      type: 'cup_round_end';
+      round: number;
+      isFinal: boolean;
+      results: CupRoundPlayerResult[];
+      totals: Record<string, number>;
+      instantEndedByName: string | null;
+      nextRoundAtEpoch: number | null;
+      nextTrackName?: string | null;
+    }
+  | { type: 'cup_reset'; config: CupConfig }
+  | { type: 'track_select'; trackId: TrackId }
   | { type: 'hb'; t: number }
   | { type: 'room_full' };
 
@@ -64,6 +91,11 @@ export interface NetworkCallbacks {
   onRemoteState: (state: NetPlayerState) => void;
   onCountdownTrigger: (delayMs: number) => void;
   onFinishUpdate: (players: RoomPlayerInfo[]) => void;
+  onTrackChange: (trackId: TrackId) => void;
+  onCupStateChange: (state: CupState) => void;
+  onCupRoundStart: (round: number, config: CupConfig, delayMs: number, trackId?: TrackId) => void;
+  onCupRoundEnd: (state: CupState, isFinal: boolean) => void;
+  onCupReset: (state: CupState) => void;
   onError: (msg: string) => void;
 }
 
@@ -74,12 +106,30 @@ export class NetworkManager {
   private localId = 'local';
   private localName = 'Racer';
   private localCustomColor: string | null = null;
+  private currentTrackId: TrackId = DEFAULT_TRACK_ID;
 
   // Full-Mesh direct connections per remote peer (max 3 other peers -> max 6 pairs across 4 players)
   private readonly ctrlConns = new Map<string, DataConnection>();
   private readonly stateConns = new Map<string, DataConnection>();
   private readonly lastHeardMs = new Map<string, number>();
   private readonly players = new Map<string, RoomPlayerInfo>();
+
+  // Custom Cup / Rounds Points System state (Host-authoritative)
+  private cupState: CupState = {
+    active: false,
+    phase: 'idle',
+    config: { ...DEFAULT_CUP_CONFIG, pointsPerRank: [...DEFAULT_CUP_CONFIG.pointsPerRank] },
+    currentRound: 0,
+    totals: {},
+    roundResults: [],
+    finishCountdownEndsAt: null,
+    firstFinisherName: null,
+    instantEndedByName: null,
+    nextRoundAtEpoch: null,
+  };
+  private cupFinishTimer: number | null = null;
+  private cupNextRoundTimer: number | null = null;
+  private cupTrackOrder: TrackId[] = [];
 
   private heartbeatTimer: number | null = null;
   private joinTimer: number | null = null;
@@ -160,6 +210,23 @@ export class NetworkManager {
 
   public getIsHost(): boolean {
     return this.isHost;
+  }
+
+  public getTrackId(): TrackId {
+    return this.currentTrackId;
+  }
+
+  public setTrackId(trackId: TrackId): void {
+    this.currentTrackId = trackId;
+    if (this.roomCode && this.isHost) {
+      this.players.forEach((p) => {
+        p.finishTimeMs = null;
+        p.cpIndex = 0;
+        p.progress = 0;
+      });
+      this.emitRoster();
+      this.broadcastCtrl({ type: 'track_select', trackId });
+    }
   }
 
   private generateRoomCode(): string {
@@ -338,6 +405,7 @@ export class NetworkManager {
   public leaveRoom(): void {
     this.clearJoinTimer();
     this.stopHeartbeatLoop();
+    this.clearCupTimers();
     this.ctrlConns.forEach((c) => c.close());
     this.stateConns.forEach((c) => c.close());
     this.ctrlConns.clear();
@@ -363,8 +431,21 @@ export class NetworkManager {
       cpIndex: 0,
       progress: 0,
     });
+    this.cupState = {
+      ...this.cupState,
+      active: false,
+      phase: 'idle',
+      currentRound: 0,
+      totals: {},
+      roundResults: [],
+      finishCountdownEndsAt: null,
+      firstFinisherName: null,
+      instantEndedByName: null,
+      nextRoundAtEpoch: null,
+    };
     this.callbacks.onStatusChange('单人练图', false);
     this.emitRoster();
+    this.emitCupState();
   }
 
   private dialPeer(targetId: string): void {
@@ -480,6 +561,12 @@ export class NetworkManager {
       } satisfies CtrlMessage);
       if (this.isHost) {
         this.broadcastRoster();
+        try {
+          conn.send({ type: 'track_select', trackId: this.currentTrackId } satisfies CtrlMessage);
+          conn.send({ type: 'cup_sync', state: this.getCupState() } satisfies CtrlMessage);
+        } catch {
+          // ignore
+        }
       }
     });
 
@@ -579,7 +666,123 @@ export class NetworkManager {
           p.progress = 1;
           this.emitRoster();
           this.callbacks.onFinishUpdate(this.getPlayers());
+          if (this.isHost && this.cupState.active && this.cupState.phase === 'racing') {
+            this.hostEvaluateCupFinish(msg.id);
+          }
         }
+        return;
+      }
+
+      if (msg.type === 'cup_config') {
+        this.cupState.config = sanitizeCupConfig(msg.config);
+        this.emitCupState();
+        return;
+      }
+
+      if (msg.type === 'cup_sync') {
+        this.cupState = {
+          active: Boolean(msg.state.active),
+          phase: msg.state.phase,
+          config: sanitizeCupConfig(msg.state.config),
+          currentRound: Math.max(0, Math.floor(Number(msg.state.currentRound) || 0)),
+          totals: { ...(msg.state.totals ?? {}) },
+          roundResults: Array.isArray(msg.state.roundResults) ? [...msg.state.roundResults] : [],
+          finishCountdownEndsAt: msg.state.finishCountdownEndsAt ?? null,
+          firstFinisherName: msg.state.firstFinisherName ?? null,
+          instantEndedByName: msg.state.instantEndedByName ?? null,
+          nextRoundAtEpoch: msg.state.nextRoundAtEpoch ?? null,
+        };
+        this.emitCupState();
+        return;
+      }
+
+      if (msg.type === 'cup_start_round') {
+        this.clearCupTimers();
+        const roundTrackId = isValidTrackId(msg.trackId) ? msg.trackId : this.currentTrackId;
+        this.currentTrackId = roundTrackId;
+        this.cupState = {
+          active: true,
+          phase: 'racing',
+          config: sanitizeCupConfig(msg.config),
+          currentRound: msg.round,
+          totals: { ...msg.totals },
+          roundResults: [],
+          finishCountdownEndsAt: null,
+          firstFinisherName: null,
+          instantEndedByName: null,
+          nextRoundAtEpoch: null,
+          nextTrackName: null,
+        };
+        this.players.forEach((p) => {
+          p.finishTimeMs = null;
+          p.cpIndex = 0;
+          p.progress = 0;
+        });
+        this.emitRoster();
+        this.emitCupState();
+        const delay = Math.max(0, msg.startAtEpoch - Date.now());
+        this.callbacks.onCupRoundStart(msg.round, this.cupState.config, delay, roundTrackId);
+        return;
+      }
+
+      if (msg.type === 'cup_finish_countdown') {
+        if (this.cupState.active && this.cupState.phase === 'racing' && this.cupState.currentRound === msg.round) {
+          this.cupState.finishCountdownEndsAt = msg.endsAtEpoch;
+          this.cupState.firstFinisherName = msg.firstFinisherName;
+          this.emitCupState();
+        }
+        return;
+      }
+
+      if (msg.type === 'cup_round_end') {
+        this.clearCupTimers();
+        this.cupState = {
+          ...this.cupState,
+          active: true,
+          phase: msg.isFinal ? 'podium' : 'round_summary',
+          currentRound: msg.round,
+          roundResults: [...msg.results],
+          totals: { ...msg.totals },
+          finishCountdownEndsAt: null,
+          instantEndedByName: msg.instantEndedByName,
+          nextRoundAtEpoch: msg.nextRoundAtEpoch ?? null,
+          nextTrackName: msg.nextTrackName ?? null,
+        };
+        this.emitCupState();
+        this.callbacks.onCupRoundEnd(this.getCupState(), msg.isFinal);
+        return;
+      }
+
+      if (msg.type === 'track_select') {
+        if (isValidTrackId(msg.trackId)) {
+          this.currentTrackId = msg.trackId;
+          this.players.forEach((p) => {
+            p.finishTimeMs = null;
+            p.cpIndex = 0;
+            p.progress = 0;
+          });
+          this.emitRoster();
+          this.callbacks.onTrackChange(msg.trackId);
+        }
+        return;
+      }
+
+      if (msg.type === 'cup_reset') {
+        this.clearCupTimers();
+        this.cupState = {
+          active: false,
+          phase: 'idle',
+          config: sanitizeCupConfig(msg.config),
+          currentRound: 0,
+          totals: {},
+          roundResults: [],
+          finishCountdownEndsAt: null,
+          firstFinisherName: null,
+          instantEndedByName: null,
+          nextRoundAtEpoch: null,
+        };
+        this.emitCupState();
+        this.callbacks.onCupReset(this.getCupState());
       }
     });
 
@@ -665,6 +868,13 @@ export class NetworkManager {
 
     if (this.isHost) {
       this.broadcastRoster();
+      // If a peer disconnects mid-cup-round and all remaining players are finished, settle immediately
+      if (this.cupState.active && this.cupState.phase === 'racing') {
+        const remaining = this.getPlayers();
+        if (remaining.length > 0 && remaining.every((p) => p.finishTimeMs !== null)) {
+          this.hostSettleCupRound(null);
+        }
+      }
     } else {
       this.emitRoster();
     }
@@ -735,6 +945,308 @@ export class NetworkManager {
       }
     }
     this.callbacks.onFinishUpdate(this.getPlayers());
+    if (this.roomCode && this.isHost && this.cupState.active && this.cupState.phase === 'racing') {
+      this.hostEvaluateCupFinish(this.localId);
+    }
+  }
+
+  // ==================== Custom Cup / Rounds Points System ====================
+
+  public getCupState(): CupState {
+    return {
+      ...this.cupState,
+      config: {
+        ...this.cupState.config,
+        pointsPerRank: [...this.cupState.config.pointsPerRank],
+      },
+      totals: { ...this.cupState.totals },
+      roundResults: [...this.cupState.roundResults],
+    };
+  }
+
+  private clearCupTimers(): void {
+    if (this.cupFinishTimer !== null) {
+      window.clearTimeout(this.cupFinishTimer);
+      this.cupFinishTimer = null;
+    }
+    if (this.cupNextRoundTimer !== null) {
+      window.clearTimeout(this.cupNextRoundTimer);
+      this.cupNextRoundTimer = null;
+    }
+  }
+
+  private emitCupState(): void {
+    this.callbacks.onCupStateChange(this.getCupState());
+  }
+
+  public setCupConfig(partial: Partial<CupConfig>): void {
+    if (!this.roomCode || !this.isHost) return;
+    const merged = sanitizeCupConfig({ ...this.cupState.config, ...partial });
+    this.cupState.config = merged;
+    this.broadcastCtrl({ type: 'cup_config', config: merged });
+    this.emitCupState();
+  }
+
+  private buildCupTrackOrder(config: CupConfig): TrackId[] {
+    const allIds = TRACK_PRESETS.map((p) => p.id);
+    const total = config.totalRounds;
+    const order: TrackId[] = [];
+
+    if (config.mapRotation === 'single') {
+      for (let i = 0; i < total; i++) order.push(this.currentTrackId);
+      return order;
+    }
+
+    if (config.mapRotation === 'cycle') {
+      for (let i = 0; i < total; i++) {
+        order.push(allIds[i % allIds.length]);
+      }
+      return order;
+    }
+
+    // Random non-repeating shuffle per batch
+    let lastId: TrackId | null = null;
+    while (order.length < total) {
+      const batch = [...allIds];
+      for (let i = batch.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [batch[i], batch[j]] = [batch[j], batch[i]];
+      }
+      if (lastId && batch.length > 1 && batch[0] === lastId) {
+        [batch[0], batch[1]] = [batch[1], batch[0]];
+      }
+      for (const id of batch) {
+        if (order.length < total) {
+          order.push(id);
+          lastId = id;
+        }
+      }
+    }
+    return order;
+  }
+
+  public startCup(): void {
+    if (!this.roomCode || !this.isHost) return;
+    this.clearCupTimers();
+    const totals: Record<string, number> = {};
+    this.players.forEach((p) => {
+      totals[p.id] = 0;
+    });
+    this.cupState.totals = totals;
+    this.cupTrackOrder = this.buildCupTrackOrder(sanitizeCupConfig(this.cupState.config));
+    this.hostStartCupRound(1);
+  }
+
+  public forceEndCupRound(): void {
+    if (!this.roomCode || !this.isHost) return;
+    if (!this.cupState.active || this.cupState.phase !== 'racing') return;
+    this.hostSettleCupRound(null);
+  }
+
+  public resetCup(): void {
+    if (!this.roomCode || !this.isHost) return;
+    this.clearCupTimers();
+    this.cupState = {
+      active: false,
+      phase: 'idle',
+      config: sanitizeCupConfig(this.cupState.config),
+      currentRound: 0,
+      totals: {},
+      roundResults: [],
+      finishCountdownEndsAt: null,
+      firstFinisherName: null,
+      instantEndedByName: null,
+      nextRoundAtEpoch: null,
+    };
+    this.players.forEach((p) => {
+      p.finishTimeMs = null;
+      p.cpIndex = 0;
+      p.progress = 0;
+    });
+    this.broadcastRoster();
+    this.broadcastCtrl({ type: 'cup_reset', config: this.cupState.config });
+    this.emitCupState();
+    this.callbacks.onCupReset(this.getCupState());
+  }
+
+  private hostStartCupRound(round: number): void {
+    if (!this.roomCode || !this.isHost) return;
+    this.clearCupTimers();
+    const config = sanitizeCupConfig(this.cupState.config);
+    const totals: Record<string, number> = { ...this.cupState.totals };
+    this.players.forEach((p) => {
+      if (!(p.id in totals)) {
+        totals[p.id] = 0;
+      }
+      p.finishTimeMs = null;
+      p.cpIndex = 0;
+      p.progress = 0;
+    });
+
+    const roundTrackId = this.cupTrackOrder[round - 1] ?? this.currentTrackId;
+    this.currentTrackId = roundTrackId;
+
+    this.cupState = {
+      active: true,
+      phase: 'racing',
+      config,
+      currentRound: round,
+      totals,
+      roundResults: [],
+      finishCountdownEndsAt: null,
+      firstFinisherName: null,
+      instantEndedByName: null,
+      nextRoundAtEpoch: null,
+      nextTrackName: null,
+    };
+
+    const startAtEpoch = Date.now() + 260;
+    this.broadcastRoster();
+    this.broadcastCtrl({
+      type: 'cup_start_round',
+      config,
+      round,
+      totals,
+      startAtEpoch,
+      trackId: roundTrackId,
+    });
+    this.emitCupState();
+    this.callbacks.onCupRoundStart(round, config, 260, roundTrackId);
+  }
+
+  private hostEvaluateCupFinish(finisherId: string): void {
+    if (!this.isHost || !this.cupState.active || this.cupState.phase !== 'racing') return;
+    const allPlayers = this.getPlayers();
+    const finisher = this.players.get(finisherId);
+    const finisherName = finisher ? `${finisher.slot + 1}P ${finisher.name}` : '1st';
+    const allFinished = allPlayers.length > 0 && allPlayers.every((p) => p.finishTimeMs !== null);
+
+    const rule = this.cupState.config.finishRule;
+
+    // Rule 1: Instant End — first player crossing finish line ends the round immediately
+    if (rule === 'instant') {
+      this.hostSettleCupRound(allFinished ? null : finisherName);
+      return;
+    }
+
+    // All players finished -> settle immediately regardless of rule
+    if (allFinished) {
+      this.hostSettleCupRound(null);
+      return;
+    }
+
+    // Rule 2: Custom Countdown — start closing countdown when the first player finishes
+    if (rule === 'countdown' && this.cupState.finishCountdownEndsAt === null) {
+      const durationMs = this.cupState.config.countdownSeconds * 1000;
+      const endsAtEpoch = Date.now() + durationMs;
+      this.cupState.finishCountdownEndsAt = endsAtEpoch;
+      this.cupState.firstFinisherName = finisherName;
+      this.broadcastCtrl({
+        type: 'cup_finish_countdown',
+        round: this.cupState.currentRound,
+        endsAtEpoch,
+        firstFinisherName: finisherName,
+      });
+      this.emitCupState();
+
+      const expectedRound = this.cupState.currentRound;
+      this.cupFinishTimer = window.setTimeout(() => {
+        this.cupFinishTimer = null;
+        if (this.isHost && this.cupState.active && this.cupState.phase === 'racing' && this.cupState.currentRound === expectedRound) {
+          this.hostSettleCupRound(null);
+        }
+      }, durationMs);
+    }
+
+    // Rule 3: wait_all — do nothing until all finish or host clicks Force End Round
+  }
+
+  private hostSettleCupRound(instantEndedByName: string | null): void {
+    if (!this.isHost || !this.cupState.active || this.cupState.phase !== 'racing') return;
+    this.clearCupTimers();
+
+    const allPlayers = this.getPlayers();
+    const finishers = allPlayers
+      .filter((p) => p.finishTimeMs !== null)
+      .sort((a, b) => (a.finishTimeMs as number) - (b.finishTimeMs as number));
+    const dnfs = allPlayers
+      .filter((p) => p.finishTimeMs === null)
+      .sort((a, b) => b.progress - a.progress);
+
+    const pointsTable = this.cupState.config.pointsPerRank;
+    const totals: Record<string, number> = { ...this.cupState.totals };
+    const results: CupRoundPlayerResult[] = [];
+
+    finishers.forEach((p, idx) => {
+      const roundPoints = pointsTable[idx] ?? 0;
+      totals[p.id] = (totals[p.id] ?? 0) + roundPoints;
+      results.push({
+        id: p.id,
+        name: p.name,
+        slot: p.slot,
+        color: p.color,
+        finishTimeMs: p.finishTimeMs,
+        isDnf: false,
+        roundRank: idx + 1,
+        roundPoints,
+        totalPoints: totals[p.id],
+      });
+    });
+
+    dnfs.forEach((p, idx) => {
+      totals[p.id] = totals[p.id] ?? 0;
+      results.push({
+        id: p.id,
+        name: p.name,
+        slot: p.slot,
+        color: p.color,
+        finishTimeMs: null,
+        isDnf: true,
+        roundRank: finishers.length + idx + 1,
+        roundPoints: 0,
+        totalPoints: totals[p.id],
+      });
+    });
+
+    const isFinal = this.cupState.currentRound >= this.cupState.config.totalRounds;
+    const nextRoundAtEpoch = isFinal ? null : Date.now() + CUP_ROUND_SUMMARY_MS;
+    const nextTrackId = isFinal ? null : (this.cupTrackOrder[this.cupState.currentRound] ?? this.currentTrackId);
+    const nextTrackName = nextTrackId ? getTrackPreset(nextTrackId).name : null;
+    this.cupState = {
+      ...this.cupState,
+      active: true,
+      phase: isFinal ? 'podium' : 'round_summary',
+      roundResults: results,
+      totals,
+      finishCountdownEndsAt: null,
+      instantEndedByName,
+      nextRoundAtEpoch,
+      nextTrackName,
+    };
+
+    this.broadcastCtrl({
+      type: 'cup_round_end',
+      round: this.cupState.currentRound,
+      isFinal,
+      results,
+      totals,
+      instantEndedByName,
+      nextRoundAtEpoch,
+      nextTrackName,
+    });
+    this.emitCupState();
+    this.callbacks.onCupRoundEnd(this.getCupState(), isFinal);
+
+    // If not the final round, automatically advance to next round after 5s stage standings display
+    if (!isFinal) {
+      const nextRound = this.cupState.currentRound + 1;
+      this.cupNextRoundTimer = window.setTimeout(() => {
+        this.cupNextRoundTimer = null;
+        if (this.isHost && this.cupState.active && this.cupState.phase === 'round_summary') {
+          this.hostStartCupRound(nextRound);
+        }
+      }, CUP_ROUND_SUMMARY_MS);
+    }
   }
 
   public resetLocalProgress(): void {

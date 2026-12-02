@@ -1,4 +1,5 @@
-const CODEC_VERSION = 1;
+const CODEC_VERSION_V1 = 1;
+const CODEC_VERSION_V2 = 2;
 const FLOATS_PER_FRAME = 7; // px, py, pz, qx, qy, qz, qw
 
 export interface SharedGhostPayload {
@@ -7,6 +8,7 @@ export interface SharedGhostPayload {
   totalTimeMs: number;
   sampleHz: number;
   frames: Float32Array;
+  inputs?: Uint8Array;
 }
 
 export interface EncodeSharedGhostInput {
@@ -15,6 +17,7 @@ export interface EncodeSharedGhostInput {
   totalTimeMs: number;
   sourceHz: number;
   frames: Float32Array;
+  inputs?: Uint8Array | null;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -120,13 +123,15 @@ export async function encodeSharedGhost(input: EncodeSharedGhostInput): Promise<
   const nameBytes = new TextEncoder().encode(safeName).subarray(0, 48);
   const [cr, cg, cb] = parseHexColor(input.color);
 
+  const hasInputs = Boolean(input.inputs && input.inputs.length >= srcCount);
+  const version = hasInputs ? CODEC_VERSION_V2 : CODEC_VERSION_V1;
   const headerSize = 12 + nameBytes.length + 12; // meta(12) + name + initPos(12)
-  const totalBytes = headerSize + frameCount * 12;
+  const totalBytes = headerSize + frameCount * 12 + (hasInputs ? frameCount : 0);
   const raw = new Uint8Array(totalBytes);
   const view = new DataView(raw.buffer);
 
   let off = 0;
-  view.setUint8(off, CODEC_VERSION);
+  view.setUint8(off, version);
   off += 1;
   view.setUint8(off, effectiveHz);
   off += 1;
@@ -190,6 +195,12 @@ export async function encodeSharedGhost(input: EncodeSharedGhostInput): Promise<
     off += 12;
   }
 
+  if (hasInputs && input.inputs) {
+    for (let i = 0; i < frameCount; i++) {
+      raw[off++] = input.inputs[sampledIndices[i]] & 0x0f;
+    }
+  }
+
   const compressed = await compressDeflateRaw(raw);
   const body = compressed && compressed.length < raw.length ? compressed : raw;
   const flag = body === compressed ? 1 : 0;
@@ -224,7 +235,7 @@ export async function decodeSharedGhost(token: string): Promise<SharedGhostPaylo
   let off = 0;
   const version = view.getUint8(off);
   off += 1;
-  if (version !== CODEC_VERSION) return null;
+  if (version !== CODEC_VERSION_V1 && version !== CODEC_VERSION_V2) return null;
 
   const sampleHz = view.getUint8(off);
   off += 1;
@@ -244,7 +255,8 @@ export async function decodeSharedGhost(token: string): Promise<SharedGhostPaylo
 
   const nameLen = view.getUint8(off);
   off += 1;
-  if (off + nameLen + 12 + frameCount * 12 > raw.length) return null;
+  const extraInputsBytes = version === CODEC_VERSION_V2 ? frameCount : 0;
+  if (off + nameLen + 12 + frameCount * 12 + extraInputsBytes > raw.length) return null;
 
   const name = new TextDecoder().decode(raw.subarray(off, off + nameLen)).trim().slice(0, 12) || 'Racer';
   off += nameLen;
@@ -284,11 +296,20 @@ export async function decodeSharedGhost(token: string): Promise<SharedGhostPaylo
     off += 12;
   }
 
+  let inputs: Uint8Array | undefined;
+  if (version === CODEC_VERSION_V2 && off + frameCount <= raw.length) {
+    inputs = new Uint8Array(frameCount);
+    for (let i = 0; i < frameCount; i++) {
+      inputs[i] = raw[off++] & 0x0f;
+    }
+  }
+
   return {
     name,
     color,
     totalTimeMs,
     sampleHz,
     frames,
+    inputs,
   };
 }

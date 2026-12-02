@@ -24,6 +24,7 @@ export class SharedGhostPlayer {
   private payload: SharedGhostPayload | null = null;
   private frameCount = 0;
   private enabled = true;
+  private currentInputMask: number | null = null;
 
   private readonly posA = new THREE.Vector3();
   private readonly posB = new THREE.Vector3();
@@ -60,12 +61,21 @@ export class SharedGhostPlayer {
   public clear(): void {
     this.payload = null;
     this.frameCount = 0;
+    this.currentInputMask = null;
     this.carMesh.group.visible = false;
     this.nameplateEl.style.display = 'none';
   }
 
   public hasGhost(): boolean {
     return this.payload !== null && this.frameCount >= 2;
+  }
+
+  public hasInputRecording(): boolean {
+    return Boolean(this.payload?.inputs && this.payload.inputs.length >= 2);
+  }
+
+  public getCurrentInputMask(): number | null {
+    return this.currentInputMask;
   }
 
   public isEnabled(): boolean {
@@ -94,6 +104,7 @@ export class SharedGhostPlayer {
     if (!active || !this.enabled || !this.payload || this.frameCount < 2) {
       this.carMesh.group.visible = false;
       this.nameplateEl.style.display = 'none';
+      this.currentInputMask = null;
       return;
     }
 
@@ -103,6 +114,9 @@ export class SharedGhostPlayer {
     const idx0 = Math.min(this.frameCount - 1, Math.floor(frameFloat));
     const idx1 = Math.min(this.frameCount - 1, idx0 + 1);
     const frac = idx0 === idx1 ? 0 : frameFloat - idx0;
+
+    this.currentInputMask =
+      this.payload.inputs && idx0 < this.payload.inputs.length ? this.payload.inputs[idx0] : null;
 
     const o0 = idx0 * FLOATS_PER_FRAME;
     const o1 = idx1 * FLOATS_PER_FRAME;
