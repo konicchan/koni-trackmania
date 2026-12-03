@@ -134,8 +134,8 @@ export class ReplayController {
       else flatTrackFwd.normalize();
       desiredPos
         .copy(carPos)
-        .addScaledVector(flatTrackFwd, -22)
-        .addScaledVector(worldUp, 16);
+        .addScaledVector(flatTrackFwd, -26)
+        .addScaledVector(worldUp, 12);
       desiredLook.copy(carPos).addScaledVector(flatTrackFwd, 12);
     }
 
