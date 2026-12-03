@@ -1280,7 +1280,9 @@ class GameApp {
           sampled.inputMask !== null && (sampled.inputMask & 2) !== 0,
           sampled.speedMs > 78
         );
-        this.replayController.updateCamera(frameDt, this.camera, focusPos, focusQuat, focusSpeed);
+        const trackProg = this.track.getProgressAtPosition(focusPos, this.lastHintSampleIdx);
+        const trackTangent = this.track.samples[trackProg.sampleIdx]?.tangent;
+        this.replayController.updateCamera(frameDt, this.camera, focusPos, focusQuat, focusSpeed, trackTangent);
         this.camera.updateMatrixWorld();
         this.environment.update(focusPos);
         this.pbGhost.update(frameDt, this.replayController.timeMs, this.camera, false);

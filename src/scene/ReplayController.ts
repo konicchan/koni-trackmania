@@ -81,7 +81,8 @@ export class ReplayController {
     camera: THREE.PerspectiveCamera,
     carPos: THREE.Vector3,
     carQuat: THREE.Quaternion,
-    speedMs = 0
+    speedMs = 0,
+    trackTangent?: THREE.Vector3
   ): void {
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(carQuat).normalize();
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(carQuat).normalize();
