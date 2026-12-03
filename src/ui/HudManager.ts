@@ -44,6 +44,7 @@ export interface HudCallbacks {
   onShowLeaderboard: () => void;
   onShareGhost: () => void;
   onCompareSharedGhost: () => void;
+  onCompareTargetChange: (target: 'pb' | 'shared') => void;
   onToggleSharedGhost: () => void;
   onCloseSharedGhost: () => void;
   onCupConfigChange: (partial: Partial<CupConfig>) => void;
@@ -362,6 +363,13 @@ export class HudManager {
     this.btnCompareSharedGhost.addEventListener('click', () => {
       blurBtn(this.btnCompareSharedGhost);
       callbacks.onCompareSharedGhost();
+    });
+
+    this.inputPadPb.addEventListener('click', () => {
+      callbacks.onCompareTargetChange('pb');
+    });
+    this.inputPadShared.addEventListener('click', () => {
+      callbacks.onCompareTargetChange('shared');
     });
 
     this.btnToggleSharedGhost.addEventListener('click', () => {
@@ -994,6 +1002,11 @@ export class HudManager {
     }
   }
 
+  public setCompareTarget(target: 'pb' | 'shared'): void {
+    this.inputPadPb.classList.toggle('active-focus', target === 'pb');
+    this.inputPadShared.classList.toggle('active-focus', target === 'shared');
+  }
+
   public setReplayMode(
     active: boolean,
     speed: 0.5 | 1 = 1,
@@ -1003,8 +1016,17 @@ export class HudManager {
   ): void {
     this.replayBar.classList.toggle('hidden', !active);
     this.speedoCluster.classList.toggle('hidden', active);
-    // Solo PB replay uses slim horizontal pill; Compare Mode uses inverted-T pyramids on the left for clear key comparison
-    this.inputOverlayRow.classList.toggle('is-replay', active && !compareMode);
+    // Both solo PB replay and Compare Mode show slim horizontal glass pills centered below the top timer
+    this.inputOverlayRow.classList.toggle('is-replay', active);
+    this.inputOverlayRow.classList.toggle('is-compare', active && compareMode);
+    this.inputPadPb.title = active && compareMode ? '点击切换主视角到自己的 PB' : '';
+    this.inputPadShared.title = active && compareMode ? '点击切换主视角到对方车手' : '';
+    if (!active || !compareMode) {
+      this.inputPadPb.classList.remove('active-focus');
+      this.inputPadShared.classList.remove('active-focus');
+    } else {
+      this.setCompareTarget('pb');
+    }
     this.btnCompareSharedGhost.textContent = active && compareMode ? '退出对比' : '对比';
     if (active) {
       this.clearCpSplit();

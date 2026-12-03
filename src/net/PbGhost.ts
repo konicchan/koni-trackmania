@@ -229,30 +229,8 @@ export class PbGhostPlayer {
     outQuat.slerpQuaternions(this.quatA, this.quatB, frac);
 
     const speedMs = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * this.sampleHz;
-    let inputMask: number | null = this.inputs && idx0 < this.inputs.length ? this.inputs[idx0] : null;
-
-    // Fallback inference for legacy PB Ghosts recorded before v2 input bitmasks
-    if (inputMask === null && idx1 > idx0) {
-      let inferred = 0;
-      const prevIdx = Math.max(0, idx0 - 1);
-      const pPrev = new THREE.Vector3(
-        f[prevIdx * FLOATS_PER_FRAME],
-        f[prevIdx * FLOATS_PER_FRAME + 1],
-        f[prevIdx * FLOATS_PER_FRAME + 2]
-      );
-      const prevSpeed = idx0 > prevIdx ? this.posA.distanceTo(pPrev) * this.sampleHz : speedMs;
-      const accel = (speedMs - prevSpeed) * this.sampleHz;
-      if (speedMs > 2 && accel > -6) inferred |= 1; // W
-      if (accel < -10) inferred |= 2; // S
-
-      const fwdA = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatA);
-      const fwdB = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatB);
-      const upA = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quatA);
-      const crossY = new THREE.Vector3().crossVectors(fwdA, fwdB).dot(upA);
-      if (crossY > 0.008) inferred |= 4; // A (left)
-      else if (crossY < -0.008) inferred |= 8; // D (right)
-      inputMask = inferred;
-    }
+    // Strictly use recorded WASD bitmasks only — never infer/fabricate brake (S) from deceleration
+    const inputMask: number | null = this.inputs && idx0 < this.inputs.length ? this.inputs[idx0] : null;
 
     return {
       speedMs,

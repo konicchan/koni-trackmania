@@ -588,7 +588,39 @@ body {
   box-shadow: 0 0 10px rgba(251, 113, 133, 0.45);
 }
 
-/* Replay Mode: compact horizontal glass pill (W A S D left-to-right) */
+/* Replay & Compare Mode: compact horizontal glass pills (W A S D left-to-right), single row centered below top timer */
+.input-overlay-row.is-replay {
+  top: 76px;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Shift down when #shared-ghost-banner is visible so it never overlaps */
+#hud:has(#shared-ghost-banner:not(.hidden)) .input-overlay-row.is-replay {
+  top: 118px;
+}
+
+.input-overlay-row.is-compare .input-pad {
+  pointer-events: auto;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.input-overlay-row.is-compare .input-pad:hover {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(15, 23, 42, 0.48);
+}
+
+.input-overlay-row.is-compare .input-pad.active-focus {
+  border-color: var(--pad-lit);
+  background: rgba(15, 23, 42, 0.56);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--pad-lit) 38%, transparent);
+}
+
 .input-overlay-row.is-replay .input-pad {
   flex-direction: row;
   gap: 7px;
@@ -831,6 +863,8 @@ body {
 
 .help-panel {
   width: 292px;
+  max-height: calc(100vh - 150px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;

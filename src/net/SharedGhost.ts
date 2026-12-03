@@ -100,6 +100,45 @@ export class SharedGhostPlayer {
     };
   }
 
+  public sampleAtTime(
+    renderLapTimeMs: number,
+    outPos: THREE.Vector3,
+    outQuat: THREE.Quaternion
+  ): { speedMs: number } | null {
+    if (!this.payload || this.frameCount < 2) return null;
+    const f = this.payload.frames;
+    const sampleHz = this.payload.sampleHz;
+    const frameFloat = Math.max(0, (renderLapTimeMs / 1000) * sampleHz);
+    const idx0 = Math.min(this.frameCount - 1, Math.floor(frameFloat));
+    const idx1 = Math.min(this.frameCount - 1, idx0 + 1);
+    const frac = idx0 === idx1 ? 0 : frameFloat - idx0;
+
+    this.posA.set(f[idx0 * FLOATS_PER_FRAME], f[idx0 * FLOATS_PER_FRAME + 1], f[idx0 * FLOATS_PER_FRAME + 2]);
+    this.posB.set(f[idx1 * FLOATS_PER_FRAME], f[idx1 * FLOATS_PER_FRAME + 1], f[idx1 * FLOATS_PER_FRAME + 2]);
+    outPos.lerpVectors(this.posA, this.posB, frac);
+
+    this.quatA
+      .set(
+        f[idx0 * FLOATS_PER_FRAME + 3],
+        f[idx0 * FLOATS_PER_FRAME + 4],
+        f[idx0 * FLOATS_PER_FRAME + 5],
+        f[idx0 * FLOATS_PER_FRAME + 6]
+      )
+      .normalize();
+    this.quatB
+      .set(
+        f[idx1 * FLOATS_PER_FRAME + 3],
+        f[idx1 * FLOATS_PER_FRAME + 4],
+        f[idx1 * FLOATS_PER_FRAME + 5],
+        f[idx1 * FLOATS_PER_FRAME + 6]
+      )
+      .normalize();
+    outQuat.slerpQuaternions(this.quatA, this.quatB, frac);
+
+    const speedMs = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * sampleHz;
+    return { speedMs };
+  }
+
   public update(
     dt: number,
     renderLapTimeMs: number,
@@ -145,31 +184,9 @@ export class SharedGhostPlayer {
 
     const estSpeed = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * sampleHz;
 
-    if (this.payload.inputs && idx0 < this.payload.inputs.length) {
-      this.currentInputMask = this.payload.inputs[idx0];
-    } else if (idx1 > idx0) {
-      let inferred = 0;
-      const prevIdx = Math.max(0, idx0 - 1);
-      const pPrev = new THREE.Vector3(
-        f[prevIdx * FLOATS_PER_FRAME],
-        f[prevIdx * FLOATS_PER_FRAME + 1],
-        f[prevIdx * FLOATS_PER_FRAME + 2]
-      );
-      const prevSpeed = idx0 > prevIdx ? this.posA.distanceTo(pPrev) * sampleHz : estSpeed;
-      const accel = (estSpeed - prevSpeed) * sampleHz;
-      if (estSpeed > 2 && accel > -6) inferred |= 1;
-      if (accel < -10) inferred |= 2;
-
-      const fwdA = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatA);
-      const fwdB = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatB);
-      const upA = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quatA);
-      const crossY = new THREE.Vector3().crossVectors(fwdA, fwdB).dot(upA);
-      if (crossY > 0.008) inferred |= 4;
-      else if (crossY < -0.008) inferred |= 8;
-      this.currentInputMask = inferred;
-    } else {
-      this.currentInputMask = 0;
-    }
+    // Strictly use recorded v2 WASD bitmasks only — never infer/fabricate brake (S) from deceleration
+    this.currentInputMask =
+      this.payload.inputs && idx0 < this.payload.inputs.length ? this.payload.inputs[idx0] : null;
 
     this.carMesh.group.visible = true;
     this.carMesh.group.position.copy(this.interpPos);

@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 
 export type ReplayCameraMode = 'chase' | 'bumper' | 'heli';
+export type CompareTarget = 'pb' | 'shared';
 
 export class ReplayController {
   public active = false;
   public compareMode = false;
+  public compareTarget: CompareTarget = 'pb';
   public playing = true;
   public timeMs = 0;
   public durationMs = 0;
@@ -20,6 +22,7 @@ export class ReplayController {
   public start(durationMs: number, compareMode = false): void {
     this.active = true;
     this.compareMode = compareMode;
+    this.compareTarget = 'pb';
     this.playing = true;
     this.timeMs = 0;
     this.durationMs = Math.max(100, durationMs);
@@ -31,7 +34,13 @@ export class ReplayController {
   public stop(): void {
     this.active = false;
     this.compareMode = false;
+    this.compareTarget = 'pb';
     this.playing = false;
+  }
+
+  public setCompareTarget(target: CompareTarget): void {
+    this.compareTarget = target;
+    this.needSnap = true;
   }
 
   public togglePlay(): boolean {

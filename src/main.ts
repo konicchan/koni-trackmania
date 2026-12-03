@@ -63,6 +63,8 @@ class GameApp {
   private readonly replayController = new ReplayController();
   private readonly replayPos = new THREE.Vector3();
   private readonly replayQuat = new THREE.Quaternion();
+  private readonly replaySharedPos = new THREE.Vector3();
+  private readonly replaySharedQuat = new THREE.Quaternion();
   private readonly effects: EffectsManager;
   private readonly practiceMarker: PracticeMarker;
   private readonly sound: SoundEngine;
@@ -360,6 +362,11 @@ class GameApp {
         void this.shareLocalPbGhost();
       },
       onCompareSharedGhost: () => this.toggleCompareMode(),
+      onCompareTargetChange: (target) => {
+        if (!this.replayController.active || !this.replayController.compareMode) return;
+        this.replayController.setCompareTarget(target);
+        this.hud.setCompareTarget(target);
+      },
       onToggleSharedGhost: () => this.toggleSharedGhost(),
       onCloseSharedGhost: () => this.closeSharedGhost(),
       onCupConfigChange: (partial) => this.network.setCupConfig(partial),
@@ -575,6 +582,7 @@ class GameApp {
   public exitReplayMode(): void {
     if (!this.replayController.active) return;
     this.replayController.stop();
+    this.carMesh.group.visible = true;
     this.minimap.setVisible(this.minimapEnabled);
     this.hud.setReplayMode(false);
     this.camController.snap();
@@ -1252,6 +1260,16 @@ class GameApp {
       this.replayController.tick(frameDt);
       const sampled = this.pbGhost.sampleAtTime(this.replayController.timeMs, this.replayPos, this.replayQuat);
       if (sampled) {
+        const isCompare = this.replayController.compareMode;
+        const trackShared =
+          isCompare && this.replayController.compareTarget === 'shared'
+            ? this.sharedGhost.sampleAtTime(this.replayController.timeMs, this.replaySharedPos, this.replaySharedQuat)
+            : null;
+        const focusPos = trackShared ? this.replaySharedPos : this.replayPos;
+        const focusQuat = trackShared ? this.replaySharedQuat : this.replayQuat;
+        const focusSpeed = trackShared ? trackShared.speedMs : sampled.speedMs;
+
+        this.carMesh.group.visible = !(this.replayController.cameraMode === 'bumper' && !trackShared);
         this.carMesh.group.position.copy(this.replayPos);
         this.carMesh.group.quaternion.copy(this.replayQuat);
         this.carMesh.updateVisuals(
@@ -1262,12 +1280,11 @@ class GameApp {
           sampled.inputMask !== null && (sampled.inputMask & 2) !== 0,
           sampled.speedMs > 78
         );
-        this.replayController.updateCamera(frameDt, this.camera, this.replayPos, this.replayQuat, sampled.speedMs);
+        this.replayController.updateCamera(frameDt, this.camera, focusPos, focusQuat, focusSpeed);
         this.camera.updateMatrixWorld();
-        this.environment.update(this.replayPos);
+        this.environment.update(focusPos);
         this.pbGhost.update(frameDt, this.replayController.timeMs, this.camera, false);
 
-        const isCompare = this.replayController.compareMode;
         this.sharedGhost.update(frameDt, this.replayController.timeMs, this.camera, isCompare, isCompare);
         this.trackVisuals.update(frameDt);
         this.hud.updateReplayBar(this.replayController.timeMs, this.replayController.durationMs, this.replayController.playing);
@@ -1275,7 +1292,10 @@ class GameApp {
         const sharedInfo = isCompare ? this.sharedGhost.getInfo() : null;
         this.hud.updateInputOverlay({
           enabled: this.inputOverlayEnabled,
-          pb: { visible: true, mask: sampled.inputMask ?? 0 },
+          pb: {
+            visible: isCompare || this.pbGhost.hasInputRecording(),
+            mask: sampled.inputMask ?? 0,
+          },
           shared: {
             visible: Boolean(isCompare && sharedInfo),
             name: sharedInfo?.name ?? '对手',
