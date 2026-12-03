@@ -521,7 +521,7 @@ function buildFullspeedHorizonDef(): TrackDefinition {
       N(-640, 47, -1050, 12.0),
     ],
     boostRanges: [[0.44, 0.68]],
-    checkpointTs: [{ t: 0.42, index: 3 }],
+    checkpointTs: [{ t: 0.68, index: 3 }],
   };
 
   const section2: TrackSectionConfig = {
