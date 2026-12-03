@@ -125,19 +125,17 @@ export class ReplayController {
       desiredPos.copy(carPos).addScaledVector(forward, -dist).addScaledVector(blendedUp, height);
       desiredLook.copy(carPos).addScaledVector(forward, 8.5).addScaledVector(blendedUp, 0.75);
     } else {
-      // Helicopter overhead tracking camera
-      targetFov = 56;
+      // Elevated overhead chase camera: centered on track axis behind the car (no lateral offset), showing the road ahead
+      targetFov = 58;
       blendedUp.copy(worldUp);
-      const flatFwd = forward.clone().setY(0);
-      if (flatFwd.lengthSq() < 1e-4) flatFwd.set(0, 0, -1);
-      else flatFwd.normalize();
-      const flatRight = new THREE.Vector3().crossVectors(flatFwd, worldUp).normalize();
+      const flatTrackFwd = (trackTangent ? trackTangent.clone() : forward.clone()).setY(0);
+      if (flatTrackFwd.lengthSq() < 1e-4) flatTrackFwd.set(0, 0, -1);
+      else flatTrackFwd.normalize();
       desiredPos
         .copy(carPos)
-        .addScaledVector(flatFwd, -24)
-        .addScaledVector(flatRight, 12)
-        .addScaledVector(worldUp, 24);
-      desiredLook.copy(carPos).addScaledVector(flatFwd, 6);
+        .addScaledVector(flatTrackFwd, -22)
+        .addScaledVector(worldUp, 16);
+      desiredLook.copy(carPos).addScaledVector(flatTrackFwd, 12);
     }
 
     if (this.needSnap) {
