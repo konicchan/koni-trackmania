@@ -4,6 +4,7 @@ export type ReplayCameraMode = 'chase' | 'bumper' | 'heli';
 
 export class ReplayController {
   public active = false;
+  public compareMode = false;
   public playing = true;
   public timeMs = 0;
   public durationMs = 0;
@@ -16,8 +17,9 @@ export class ReplayController {
   private currentFov = 65;
   private needSnap = true;
 
-  public start(durationMs: number): void {
+  public start(durationMs: number, compareMode = false): void {
     this.active = true;
+    this.compareMode = compareMode;
     this.playing = true;
     this.timeMs = 0;
     this.durationMs = Math.max(100, durationMs);
@@ -28,6 +30,7 @@ export class ReplayController {
 
   public stop(): void {
     this.active = false;
+    this.compareMode = false;
     this.playing = false;
   }
 

@@ -100,8 +100,14 @@ export class SharedGhostPlayer {
     };
   }
 
-  public update(dt: number, renderLapTimeMs: number, camera: THREE.PerspectiveCamera, active: boolean): void {
-    if (!active || !this.enabled || !this.payload || this.frameCount < 2) {
+  public update(
+    dt: number,
+    renderLapTimeMs: number,
+    camera: THREE.PerspectiveCamera,
+    active: boolean,
+    forceVisible = false
+  ): void {
+    if (!active || (!this.enabled && !forceVisible) || !this.payload || this.frameCount < 2) {
       this.carMesh.group.visible = false;
       this.nameplateEl.style.display = 'none';
       this.currentInputMask = null;
@@ -115,25 +121,67 @@ export class SharedGhostPlayer {
     const idx1 = Math.min(this.frameCount - 1, idx0 + 1);
     const frac = idx0 === idx1 ? 0 : frameFloat - idx0;
 
-    this.currentInputMask =
-      this.payload.inputs && idx0 < this.payload.inputs.length ? this.payload.inputs[idx0] : null;
-
-    const o0 = idx0 * FLOATS_PER_FRAME;
-    const o1 = idx1 * FLOATS_PER_FRAME;
-
-    this.posA.set(f[o0], f[o0 + 1], f[o0 + 2]);
-    this.posB.set(f[o1], f[o1 + 1], f[o1 + 2]);
+    this.posA.set(f[idx0 * FLOATS_PER_FRAME], f[idx0 * FLOATS_PER_FRAME + 1], f[idx0 * FLOATS_PER_FRAME + 2]);
+    this.posB.set(f[idx1 * FLOATS_PER_FRAME], f[idx1 * FLOATS_PER_FRAME + 1], f[idx1 * FLOATS_PER_FRAME + 2]);
     this.interpPos.lerpVectors(this.posA, this.posB, frac);
 
-    this.quatA.set(f[o0 + 3], f[o0 + 4], f[o0 + 5], f[o0 + 6]).normalize();
-    this.quatB.set(f[o1 + 3], f[o1 + 4], f[o1 + 5], f[o1 + 6]).normalize();
+    this.quatA
+      .set(
+        f[idx0 * FLOATS_PER_FRAME + 3],
+        f[idx0 * FLOATS_PER_FRAME + 4],
+        f[idx0 * FLOATS_PER_FRAME + 5],
+        f[idx0 * FLOATS_PER_FRAME + 6]
+      )
+      .normalize();
+    this.quatB
+      .set(
+        f[idx1 * FLOATS_PER_FRAME + 3],
+        f[idx1 * FLOATS_PER_FRAME + 4],
+        f[idx1 * FLOATS_PER_FRAME + 5],
+        f[idx1 * FLOATS_PER_FRAME + 6]
+      )
+      .normalize();
     this.interpQuat.slerpQuaternions(this.quatA, this.quatB, frac);
+
+    const estSpeed = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * sampleHz;
+
+    if (this.payload.inputs && idx0 < this.payload.inputs.length) {
+      this.currentInputMask = this.payload.inputs[idx0];
+    } else if (idx1 > idx0) {
+      let inferred = 0;
+      const prevIdx = Math.max(0, idx0 - 1);
+      const pPrev = new THREE.Vector3(
+        f[prevIdx * FLOATS_PER_FRAME],
+        f[prevIdx * FLOATS_PER_FRAME + 1],
+        f[prevIdx * FLOATS_PER_FRAME + 2]
+      );
+      const prevSpeed = idx0 > prevIdx ? this.posA.distanceTo(pPrev) * sampleHz : estSpeed;
+      const accel = (estSpeed - prevSpeed) * sampleHz;
+      if (estSpeed > 2 && accel > -6) inferred |= 1;
+      if (accel < -10) inferred |= 2;
+
+      const fwdA = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatA);
+      const fwdB = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quatB);
+      const upA = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quatA);
+      const crossY = new THREE.Vector3().crossVectors(fwdA, fwdB).dot(upA);
+      if (crossY > 0.008) inferred |= 4;
+      else if (crossY < -0.008) inferred |= 8;
+      this.currentInputMask = inferred;
+    } else {
+      this.currentInputMask = 0;
+    }
 
     this.carMesh.group.visible = true;
     this.carMesh.group.position.copy(this.interpPos);
     this.carMesh.group.quaternion.copy(this.interpQuat);
 
-    const estSpeed = idx0 === idx1 ? 0 : this.posB.distanceTo(this.posA) * sampleHz;
+    // Prevent ghost front wing/nose from clipping through first-person bumper camera when tied
+    if (camera.position.distanceTo(this.interpPos) < 1.35) {
+      this.carMesh.group.visible = false;
+      this.nameplateEl.style.display = 'none';
+      return;
+    }
+
     this.carMesh.updateVisuals(dt, estSpeed, 0, [0.22, 0.22, 0.22, 0.22], false, estSpeed > 78);
 
     this.anchor.copy(this.interpPos).add(new THREE.Vector3(0, 1.95, 0));

@@ -19,6 +19,7 @@ import { PbGhostPlayer, PbGhostRecorder } from './net/PbGhost';
 import { SharedGhostPlayer } from './net/SharedGhost';
 import { decodeSharedGhost, encodeSharedGhost } from './net/GhostShareCodec';
 import { formatTimeMs, HudManager } from './ui/HudManager';
+import { MinimapRenderer, MinimapRival } from './ui/MinimapRenderer';
 import {
   CupState,
   DEFAULT_CUP_CONFIG,
@@ -35,6 +36,7 @@ const PB_SPLITS_KEY = 'tm_stadium_pb_splits';
 const TRACK_STORAGE_KEY = 'tm_stadium_track_id_v1';
 const PB_GHOST_ENABLED_KEY = 'tm_stadium_pb_ghost_enabled_v1';
 const INPUT_OVERLAY_ENABLED_KEY = 'tm_stadium_input_overlay_v1';
+const MINIMAP_ENABLED_KEY = 'tm_stadium_minimap_enabled_v1';
 
 interface PracticeSnapshot {
   physics: VehiclePhysicsSnapshot;
@@ -65,6 +67,9 @@ class GameApp {
   private readonly practiceMarker: PracticeMarker;
   private readonly sound: SoundEngine;
   private readonly hud: HudManager;
+  private readonly minimap: MinimapRenderer;
+  private readonly minimapFwd = new THREE.Vector3();
+  private readonly minimapRivals: MinimapRival[] = [];
   private readonly network: NetworkManager;
   private readonly input: InputManager;
   private readonly nameplateRoot = document.getElementById('nameplates')!;
@@ -88,7 +93,8 @@ class GameApp {
   private pbTimeMs: number | null = null;
   private pbSplits: number[] = [];
   private pbGhostEnabled = true;
-  private inputOverlayEnabled = true;
+  private inputOverlayEnabled = false;
+  private minimapEnabled = true;
 
   // Practice Mode state (Quicksave/Quickload & PB pollution protection)
   private savedPracticeState: PracticeSnapshot | null = null;
@@ -132,7 +138,9 @@ class GameApp {
       const savedGhostPref = localStorage.getItem(PB_GHOST_ENABLED_KEY);
       if (savedGhostPref === '0') this.pbGhostEnabled = false;
       const savedInputPref = localStorage.getItem(INPUT_OVERLAY_ENABLED_KEY);
-      if (savedInputPref === '0') this.inputOverlayEnabled = false;
+      if (savedInputPref === '1') this.inputOverlayEnabled = true;
+      const savedMinimapPref = localStorage.getItem(MINIMAP_ENABLED_KEY);
+      if (savedMinimapPref === '0') this.minimapEnabled = false;
     } catch {
       // ignore
     }
@@ -155,6 +163,13 @@ class GameApp {
     this.track = new StadiumTrack(initialTrackId);
     this.trackVisuals = buildTrackVisuals(this.track);
     this.scene.add(this.trackVisuals.group);
+
+    this.minimap = new MinimapRenderer(
+      document.getElementById('minimap-wrap')!,
+      document.getElementById('minimap-canvas') as HTMLCanvasElement,
+      this.track
+    );
+    this.minimap.setVisible(this.minimapEnabled);
 
     this.collider = new TrackCollider(this.track);
     this.physics = new VehiclePhysics();
@@ -344,6 +359,7 @@ class GameApp {
       onShareGhost: () => {
         void this.shareLocalPbGhost();
       },
+      onCompareSharedGhost: () => this.toggleCompareMode(),
       onToggleSharedGhost: () => this.toggleSharedGhost(),
       onCloseSharedGhost: () => this.closeSharedGhost(),
       onCupConfigChange: (partial) => this.network.setCupConfig(partial),
@@ -373,6 +389,9 @@ class GameApp {
       onToggleCamera: () => {
         const mode = this.camController.toggleMode();
         this.hud.setCameraLabel(mode);
+      },
+      onToggleMinimap: () => {
+        this.toggleMinimap();
       },
       onCycleSpectate: () => this.cycleSpectateTarget(),
       onQuickSave: () => this.quickSaveState(),
@@ -502,14 +521,61 @@ class GameApp {
       return;
     }
     this.hud.hideFinishModal();
-    this.replayController.start(raw.totalTimeMs);
-    this.hud.setReplayMode(true, this.replayController.speed, this.replayController.cameraMode);
+    this.replayController.start(raw.totalTimeMs, false);
+    this.minimap.setVisible(false);
+    this.hud.setReplayMode(true, this.replayController.speed, this.replayController.cameraMode, false);
     this.effects.clearSkids();
+  }
+
+  public toggleCompareMode(): void {
+    if (this.replayController.active && this.replayController.compareMode) {
+      this.exitReplayMode();
+      return;
+    }
+    const pbRaw = this.pbGhost.getRawRecording();
+    const sharedInfo = this.sharedGhost.getInfo();
+    if (!sharedInfo) return;
+    if (!pbRaw) {
+      this.hud.showPracticeToast('请先在本赛道跑出正式 PB 成绩再进行对比', 'warn');
+      return;
+    }
+
+    // Auto-enable Input Overlay when entering PB vs Rival comparison
+    if (!this.inputOverlayEnabled) {
+      this.inputOverlayEnabled = true;
+      try {
+        localStorage.setItem(INPUT_OVERLAY_ENABLED_KEY, '1');
+      } catch {
+        // ignore
+      }
+      this.hud.setInputOverlayEnabled(true);
+    }
+
+    this.hud.hideFinishModal();
+    const durationMs = Math.max(pbRaw.totalTimeMs, sharedInfo.totalTimeMs);
+    this.replayController.start(durationMs, true);
+    this.minimap.setVisible(false);
+    this.hud.setReplayMode(true, this.replayController.speed, this.replayController.cameraMode, true, sharedInfo.name);
+    this.effects.clearSkids();
+  }
+
+  private toggleMinimap(): boolean {
+    this.minimapEnabled = !this.minimapEnabled;
+    try {
+      localStorage.setItem(MINIMAP_ENABLED_KEY, this.minimapEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    if (!this.replayController.active) {
+      this.minimap.setVisible(this.minimapEnabled);
+    }
+    return this.minimapEnabled;
   }
 
   public exitReplayMode(): void {
     if (!this.replayController.active) return;
     this.replayController.stop();
+    this.minimap.setVisible(this.minimapEnabled);
     this.hud.setReplayMode(false);
     this.camController.snap();
   }
@@ -534,6 +600,7 @@ class GameApp {
     this.track = new StadiumTrack(trackId);
     this.trackVisuals = buildTrackVisuals(this.track);
     this.scene.add(this.trackVisuals.group);
+    this.minimap.setTrack(this.track);
     this.collider = new TrackCollider(this.track);
     this.environment.applyTheme(this.track.theme);
 
@@ -675,6 +742,9 @@ class GameApp {
   }
 
   private closeSharedGhost(): void {
+    if (this.replayController.active && this.replayController.compareMode) {
+      this.exitReplayMode();
+    }
     this.sharedGhost.clear();
     this.hud.setSharedGhostBanner(null);
     if (window.location.hash.startsWith('#ghost=')) {
@@ -993,6 +1063,7 @@ class GameApp {
     this.practiceMarker.setVisible(false);
     this.hud.hideFinishModal();
     this.hud.setSpectateHud(null);
+    this.hud.clearCpSplit();
 
     this.pbRecorder.reset();
     this.setPracticeMode(false);
@@ -1023,19 +1094,8 @@ class GameApp {
   }
 
   private updateRaceProgress(dtMs: number): void {
-    const input = this.input.getState();
-
-    if (!this.timerRunning && !this.finished && !this.controlsLocked) {
-      if (input.throttle > 0.1 || input.brake > 0.1 || this.physics.velocity.lengthSq() > 4) {
-        this.timerRunning = true;
-      }
-    }
-
     if (this.timerRunning && !this.finished) {
       this.lapTimeMs += dtMs;
-      if (!this.isPracticeRun) {
-        this.pbRecorder.tick120Hz(this.physics.position, this.physics.quaternion, packInputMask(input));
-      }
     }
 
     if (this.physics.position.y < -40) {
@@ -1187,7 +1247,7 @@ class GameApp {
     const frameDt = Math.min((now - this.lastFrameTime) / 1000, 0.05);
     this.lastFrameTime = now;
 
-    // PB Cinematic Replay Mode loop (pauses live physics & drives local car mesh along PB recording)
+    // PB Cinematic Replay / PB-vs-Rival Compare Mode loop
     if (this.replayController.active) {
       this.replayController.tick(frameDt);
       const sampled = this.pbGhost.sampleAtTime(this.replayController.timeMs, this.replayPos, this.replayQuat);
@@ -1203,16 +1263,25 @@ class GameApp {
           sampled.speedMs > 78
         );
         this.replayController.updateCamera(frameDt, this.camera, this.replayPos, this.replayQuat, sampled.speedMs);
+        this.camera.updateMatrixWorld();
         this.environment.update(this.replayPos);
         this.pbGhost.update(frameDt, this.replayController.timeMs, this.camera, false);
-        this.sharedGhost.update(frameDt, this.replayController.timeMs, this.camera, false);
+
+        const isCompare = this.replayController.compareMode;
+        this.sharedGhost.update(frameDt, this.replayController.timeMs, this.camera, isCompare, isCompare);
         this.trackVisuals.update(frameDt);
         this.hud.updateReplayBar(this.replayController.timeMs, this.replayController.durationMs, this.replayController.playing);
+
+        const sharedInfo = isCompare ? this.sharedGhost.getInfo() : null;
         this.hud.updateInputOverlay({
           enabled: this.inputOverlayEnabled,
-          you: { visible: false, color: this.localColor, mask: 0 },
           pb: { visible: true, mask: sampled.inputMask ?? 0 },
-          shared: { visible: false, name: '', color: '#00F5D4', mask: 0 },
+          shared: {
+            visible: Boolean(isCompare && sharedInfo),
+            name: sharedInfo?.name ?? '对手',
+            color: sharedInfo?.color ?? '#00F5D4',
+            mask: this.sharedGhost.getCurrentInputMask() ?? 0,
+          },
         });
       }
       this.renderer.render(this.scene, this.camera);
@@ -1252,6 +1321,15 @@ class GameApp {
     this.accumulator += frameDt;
     while (this.accumulator >= FIXED_DT) {
       this.prevLapTimeMs = this.lapTimeMs;
+      // Start timer and capture pre-step pose BEFORE physics.step so Ghost frame[0] is exact t=0.000ms (zero lead bias)
+      if (!this.timerRunning && !this.finished && !this.controlsLocked) {
+        if (inputState.throttle > 0.1 || inputState.brake > 0.1 || this.physics.velocity.lengthSq() > 4) {
+          this.timerRunning = true;
+        }
+      }
+      if (this.timerRunning && !this.finished && !this.isPracticeRun) {
+        this.pbRecorder.tick120Hz(this.physics.position, this.physics.quaternion, packInputMask(inputState));
+      }
       this.physics.step(FIXED_DT, inputState, this.collider, lockMode);
       this.updateRaceProgress(FIXED_DT * 1000);
       this.accumulator -= FIXED_DT;
@@ -1342,17 +1420,12 @@ class GameApp {
     this.pbGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished && this.pbGhostEnabled);
     this.sharedGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished);
 
-    // Update Top-Center Input Overlay (Option A: side-by-side YOU + PB + Shared Ghost comparison)
+    // Update Left-Docked Input Overlay (Ghost comparison only — never shows live local YOU keys during driving)
     const pbInputMask = this.pbGhost.getCurrentInputMask();
     const sharedInfo = this.sharedGhost.getInfo();
     const sharedInputMask = this.sharedGhost.getCurrentInputMask();
     this.hud.updateInputOverlay({
       enabled: this.inputOverlayEnabled && !this.finished,
-      you: {
-        visible: true,
-        color: this.localColor,
-        mask: this.controlsLocked ? 0 : packInputMask(inputState),
-      },
       pb: {
         visible: this.pbGhostEnabled && this.pbGhost.hasInputRecording() && pbInputMask !== null,
         mask: pbInputMask ?? 0,
@@ -1448,6 +1521,29 @@ class GameApp {
       hudRoot.dataset.cupLap = String(this.cupCurrentLap);
       hudRoot.dataset.trackId = this.track.id;
     }
+
+    // Update Bottom-Left Scheme B Minimap (local car arrow + multiplayer rival dots only)
+    this.minimapRivals.length = 0;
+    const localId = this.network.getLocalId();
+    for (const p of this.network.getPlayers()) {
+      if (p.id === localId) continue;
+      const ghost = this.ghosts.get(p.id);
+      if (!ghost) continue;
+      const st = ghost.getSpectateState();
+      if (st.hasData) {
+        this.minimapRivals.push({ x: st.pos.x, z: st.pos.z, color: p.color });
+      }
+    }
+    this.minimapFwd.set(0, 0, -1).applyQuaternion(this.interpQuat);
+    const carHeading = Math.atan2(this.minimapFwd.x, -this.minimapFwd.z);
+    this.minimap.render({
+      carX: this.interpPos.x,
+      carZ: this.interpPos.z,
+      carHeading,
+      carColor: this.localColor,
+      activeSampleIdx: this.lastHintSampleIdx,
+      rivals: this.minimapRivals,
+    });
 
     this.renderer.render(this.scene, this.camera);
   };

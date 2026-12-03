@@ -4,6 +4,7 @@ export interface InputCallbacks {
   onResetCheckpoint: () => void;
   onRestartLap: () => void;
   onToggleCamera: () => void;
+  onToggleMinimap: () => void;
   onCycleSpectate: () => void;
   onQuickSave: () => void;
   onQuickLoad: () => void;
@@ -77,6 +78,10 @@ export class InputManager {
       }
       if (code === 'KeyC') {
         this.callbacks.onToggleCamera();
+        return;
+      }
+      if (code === 'KeyM') {
+        this.callbacks.onToggleMinimap();
         return;
       }
       if (code === 'KeyG') {

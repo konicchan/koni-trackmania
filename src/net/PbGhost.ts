@@ -277,6 +277,14 @@ export class PbGhostPlayer {
     this.carMesh.group.position.copy(this.interpPos);
     this.carMesh.group.quaternion.copy(this.interpQuat);
 
+    // Prevent ghost front wing/nose from clipping through first-person bumper camera when tied at same speed
+    const camDist = camera.position.distanceTo(this.interpPos);
+    if (camDist < 1.35) {
+      this.carMesh.group.visible = false;
+      this.nameplateEl.style.display = 'none';
+      return;
+    }
+
     this.carMesh.updateVisuals(dt, sampled.speedMs, 0, [0.22, 0.22, 0.22, 0.22], false, sampled.speedMs > 78);
 
     // Project nameplate to screen space

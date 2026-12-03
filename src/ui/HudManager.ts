@@ -43,6 +43,7 @@ export interface HudCallbacks {
   onTuningChange: (tuning: VehicleTuning) => void;
   onShowLeaderboard: () => void;
   onShareGhost: () => void;
+  onCompareSharedGhost: () => void;
   onToggleSharedGhost: () => void;
   onCloseSharedGhost: () => void;
   onCupConfigChange: (partial: Partial<CupConfig>) => void;
@@ -84,6 +85,7 @@ export class HudManager {
   private readonly sharedGhostBanner = document.getElementById('shared-ghost-banner')!;
   private readonly sharedGhostDot = document.getElementById('shared-ghost-dot')!;
   private readonly sharedGhostText = document.getElementById('shared-ghost-text')!;
+  private readonly btnCompareSharedGhost = document.getElementById('btn-compare-shared-ghost')!;
   private readonly btnToggleSharedGhost = document.getElementById('btn-toggle-shared-ghost')!;
   private readonly btnCloseSharedGhost = document.getElementById('btn-close-shared-ghost')!;
   private readonly splitToastEl = document.getElementById('split-toast')!;
@@ -92,19 +94,21 @@ export class HudManager {
   private readonly btnShareGhost = document.getElementById('btn-share-ghost')!;
   private readonly btnTogglePbGhost = document.getElementById('btn-toggle-pb-ghost')!;
   private readonly btnToggleInputOverlay = document.getElementById('btn-toggle-input-overlay')!;
-  private readonly camLabelEl = document.getElementById('cam-label')!;
+  private readonly camLabelEl = document.getElementById('cam-label');
 
-  // Input Overlay (Top-Center, below shared-ghost-banner)
+  // Input Overlay (Left-Docked below room panel, Scheme C — Ghost comparison only)
   private readonly inputOverlayRow = document.getElementById('input-overlay-row')!;
-  private readonly inputPadYou = document.getElementById('input-pad-you')!;
   private readonly inputPadPb = document.getElementById('input-pad-pb')!;
   private readonly inputPadShared = document.getElementById('input-pad-shared')!;
-  private readonly inputDotYou = document.getElementById('input-dot-you')!;
   private readonly inputDotShared = document.getElementById('input-dot-shared')!;
   private readonly inputLabelShared = document.getElementById('input-label-shared')!;
-  private readonly padKeysYou: Record<'w' | 'a' | 's' | 'd', HTMLElement>;
   private readonly padKeysPb: Record<'w' | 'a' | 's' | 'd', HTMLElement>;
   private readonly padKeysShared: Record<'w' | 'a' | 's' | 'd', HTMLElement>;
+
+  private cpSplitTimer: number | null = null;
+  private cpSplitActive = false;
+  private lastCpCount = 0;
+  private lastTotalCps = 4;
 
   // Replay Control Bar UI
   private readonly replayBar = document.getElementById('replay-bar')!;
@@ -250,7 +254,6 @@ export class HudManager {
       s: pad.querySelector<HTMLElement>('[data-k="s"]')!,
       d: pad.querySelector<HTMLElement>('[data-k="d"]')!,
     });
-    this.padKeysYou = grabPadKeys(this.inputPadYou);
     this.padKeysPb = grabPadKeys(this.inputPadPb);
     this.padKeysShared = grabPadKeys(this.inputPadShared);
 
@@ -354,6 +357,11 @@ export class HudManager {
     this.btnFinishShareGhost.addEventListener('click', () => {
       blurBtn(this.btnFinishShareGhost);
       callbacks.onShareGhost();
+    });
+
+    this.btnCompareSharedGhost.addEventListener('click', () => {
+      blurBtn(this.btnCompareSharedGhost);
+      callbacks.onCompareSharedGhost();
     });
 
     this.btnToggleSharedGhost.addEventListener('click', () => {
@@ -804,10 +812,14 @@ export class HudManager {
   }
 
   public updateVehicle(t: VehicleTelemetry, lapTimeMs: number, cpCount: number, totalCps: number): void {
+    this.lastCpCount = cpCount;
+    this.lastTotalCps = totalCps;
     this.speedNumEl.textContent = String(Math.round(t.speedKmh));
     this.gearEl.textContent = String(t.gear);
     this.lapTimerEl.textContent = formatTimeMs(lapTimeMs);
-    this.cpBadgeEl.textContent = `CP ${cpCount} / ${totalCps}`;
+    if (!this.cpSplitActive) {
+      this.cpBadgeEl.textContent = `CP ${cpCount} / ${totalCps}`;
+    }
 
     const normRpm = Math.max(0, Math.min(1, (t.rpm - 1100) / 7600));
     const litCount = Math.round(normRpm * this.rpmSegments.length);
@@ -883,32 +895,36 @@ export class HudManager {
     }, 3600);
   }
 
-  public showSplit(deltaMs: number | null, cpLabel: string): void {
-    if (this.splitHideTimer !== null) {
-      window.clearTimeout(this.splitHideTimer);
+  public clearCpSplit(): void {
+    if (this.cpSplitTimer !== null) {
+      window.clearTimeout(this.cpSplitTimer);
+      this.cpSplitTimer = null;
     }
-    this.splitToastEl.classList.remove(
-      'hidden',
-      'faster',
-      'slower',
-      'neutral',
-      'practice-save',
-      'practice-load',
-      'practice-warn'
-    );
+    this.cpSplitActive = false;
+    this.cpBadgeEl.classList.remove('split-faster', 'split-slower');
+    this.cpBadgeEl.textContent = `CP ${this.lastCpCount} / ${this.lastTotalCps}`;
+  }
 
+  public showSplit(deltaMs: number | null, _cpLabel: string): void {
     if (deltaMs === null) {
-      this.splitToastEl.textContent = `${cpLabel} CHECKPOINT`;
-      this.splitToastEl.classList.add('neutral');
-    } else {
-      const sec = deltaMs / 1000;
-      const sign = sec >= 0 ? '+' : '';
-      this.splitToastEl.textContent = `${cpLabel}  ${sign}${sec.toFixed(3)}s`;
-      this.splitToastEl.classList.add(sec <= 0 ? 'faster' : 'slower');
+      return;
+    }
+    if (this.cpSplitTimer !== null) {
+      window.clearTimeout(this.cpSplitTimer);
     }
 
-    this.splitHideTimer = window.setTimeout(() => {
-      this.splitToastEl.classList.add('hidden');
+    const sec = deltaMs / 1000;
+    const sign = sec >= 0 ? '+' : '';
+    this.cpSplitActive = true;
+    this.cpBadgeEl.textContent = `${sign}${sec.toFixed(3)}s`;
+    this.cpBadgeEl.classList.remove('split-faster', 'split-slower');
+    this.cpBadgeEl.classList.add(sec <= 0 ? 'split-faster' : 'split-slower');
+
+    this.cpSplitTimer = window.setTimeout(() => {
+      this.cpSplitTimer = null;
+      this.cpSplitActive = false;
+      this.cpBadgeEl.classList.remove('split-faster', 'split-slower');
+      this.cpBadgeEl.textContent = `CP ${this.lastCpCount} / ${this.lastTotalCps}`;
     }, 2400);
   }
 
@@ -956,20 +972,12 @@ export class HudManager {
 
   public updateInputOverlay(opts: {
     enabled: boolean;
-    you: { visible: boolean; color: string; mask: number };
     pb: { visible: boolean; mask: number };
     shared: { visible: boolean; name: string; color: string; mask: number };
   }): void {
-    const anyVisible = opts.enabled && (opts.you.visible || opts.pb.visible || opts.shared.visible);
+    const anyVisible = opts.enabled && (opts.pb.visible || opts.shared.visible);
     this.inputOverlayRow.classList.toggle('hidden', !anyVisible);
     if (!anyVisible) return;
-
-    this.inputPadYou.classList.toggle('hidden', !opts.you.visible);
-    if (opts.you.visible) {
-      this.inputDotYou.style.background = opts.you.color;
-      this.inputPadYou.style.setProperty('--pad-lit', opts.you.color);
-      this.applyMaskToKeys(this.padKeysYou, opts.you.mask);
-    }
 
     this.inputPadPb.classList.toggle('hidden', !opts.pb.visible);
     if (opts.pb.visible) {
@@ -986,13 +994,23 @@ export class HudManager {
     }
   }
 
-  public setReplayMode(active: boolean, speed: 0.5 | 1 = 1, cam: ReplayCameraMode = 'chase'): void {
+  public setReplayMode(
+    active: boolean,
+    speed: 0.5 | 1 = 1,
+    cam: ReplayCameraMode = 'chase',
+    compareMode = false,
+    rivalName = ''
+  ): void {
     this.replayBar.classList.toggle('hidden', !active);
     this.speedoCluster.classList.toggle('hidden', active);
-    this.inputOverlayRow.classList.toggle('is-replay', active);
+    // Solo PB replay uses slim horizontal pill; Compare Mode uses inverted-T pyramids on the left for clear key comparison
+    this.inputOverlayRow.classList.toggle('is-replay', active && !compareMode);
+    this.btnCompareSharedGhost.textContent = active && compareMode ? '退出对比' : '对比';
     if (active) {
+      this.clearCpSplit();
       this.spectateBar.classList.add('hidden');
       this.btnReplayPlay.textContent = '⏸';
+      this.cpBadgeEl.textContent = compareMode ? `PB vs ${rivalName}` : 'PB REPLAY';
       for (const b of this.replaySpeedBtns) {
         b.classList.toggle('active', Number(b.dataset.speed) === speed);
       }
@@ -1003,6 +1021,7 @@ export class HudManager {
   }
 
   public updateReplayBar(timeMs: number, durationMs: number, playing: boolean): void {
+    this.lapTimerEl.textContent = formatTimeMs(timeMs);
     this.replayTimeEl.textContent = `${formatTimeMs(timeMs)} / ${formatTimeMs(durationMs)}`;
     this.btnReplayPlay.textContent = playing ? '⏸' : '▶';
     if (document.activeElement !== this.replaySeekInput) {
@@ -1012,7 +1031,9 @@ export class HudManager {
   }
 
   public setCameraLabel(mode: 'chase' | 'bumper'): void {
-    this.camLabelEl.textContent = mode === 'chase' ? '跟车' : '车头';
+    if (this.camLabelEl) {
+      this.camLabelEl.textContent = mode === 'chase' ? '跟车' : '车头';
+    }
   }
 
   public setCountdown(text: string | null): void {
