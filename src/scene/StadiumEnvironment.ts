@@ -49,19 +49,29 @@ function createGroundGridTexture(
 export class StadiumEnvironment {
   public readonly group = new THREE.Group();
   public readonly sunLight: THREE.DirectionalLight;
-  private readonly scene: THREE.Scene;
+  private readonly arenaGroup = new THREE.Group();
+  private readonly skyDome: THREE.Mesh;
+  private readonly groundMesh: THREE.Mesh;
+  private readonly fog: THREE.Fog;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly skyMat: THREE.ShaderMaterial;
   private readonly groundMat: THREE.MeshStandardMaterial;
   private groundTex: THREE.CanvasTexture;
+  private readonly endlessGroundTex: THREE.CanvasTexture;
   private readonly arenaGlowMat: THREE.MeshBasicMaterial;
   private readonly sunOffsetDir = new THREE.Vector3(0.45, 0.65, -0.55).normalize();
+  private endlessMode = false;
+
+  // Pre-allocated scratch objects for zero-GC per-frame theme blending
+  private readonly tmpColA = new THREE.Color();
+  private readonly tmpColB = new THREE.Color();
+  private readonly tmpDirA = new THREE.Vector3();
+  private readonly tmpDirB = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, initialTheme?: TrackTheme) {
-    this.scene = scene;
-
-    // Bright crisp daylight Stadium fog (updated dynamically by applyTheme)
-    scene.fog = new THREE.Fog('#c8e8ff', 650, 2500);
+    // Bright crisp daylight Stadium fog (mutated in-place by applyTheme / applyBlendedTheme)
+    this.fog = new THREE.Fog('#c8e8ff', 650, 2500);
+    scene.fog = this.fog;
 
     // Custom GLSL Sky Dome with Sun Disc & theme-driven palette
     const skyGeo = new THREE.SphereGeometry(2400, 32, 20);
@@ -104,8 +114,8 @@ export class StadiumEnvironment {
         }
       `,
     });
-    const skyDome = new THREE.Mesh(skyGeo, this.skyMat);
-    this.group.add(skyDome);
+    this.skyDome = new THREE.Mesh(skyGeo, this.skyMat);
+    this.group.add(this.skyDome);
 
     // Lighting
     this.hemiLight = new THREE.HemisphereLight('#e0f2fe', '#64748b', 1.15);
@@ -134,20 +144,27 @@ export class StadiumEnvironment {
       'rgba(255, 255, 255, 0.45)',
       'rgba(14, 116, 144, 0.25)'
     );
+    this.endlessGroundTex = createGroundGridTexture(
+      '#f0f0f0',
+      '#e2e2e2',
+      '#ffffff',
+      '#c4c4c4'
+    );
     this.groundMat = new THREE.MeshStandardMaterial({
       map: this.groundTex,
       roughness: 0.92,
       metalness: 0.02,
     });
-    const ground = new THREE.Mesh(groundGeo, this.groundMat);
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.set(80, 0, -560);
-    ground.receiveShadow = true;
-    this.group.add(ground);
+    this.groundMesh = new THREE.Mesh(groundGeo, this.groundMat);
+    this.groundMesh.rotation.x = -Math.PI / 2;
+    this.groundMesh.position.set(80, 0, -560);
+    this.groundMesh.receiveShadow = true;
+    this.group.add(this.groundMesh);
 
     this.arenaGlowMat = new THREE.MeshBasicMaterial({ color: '#00e5ff' });
 
     // Giant Futuristic Stadium Arena Frame circling the entire track
+    this.group.add(this.arenaGroup);
     this.buildArenaArchitecture();
     scene.add(this.group);
 
@@ -156,8 +173,26 @@ export class StadiumEnvironment {
     }
   }
 
+  public setEndlessMode(enabled: boolean): void {
+    this.endlessMode = enabled;
+    if (enabled) {
+      this.arenaGroup.visible = false;
+      this.groundMat.map = this.endlessGroundTex;
+      this.groundMat.needsUpdate = true;
+    } else {
+      this.arenaGroup.visible = true;
+      this.groundMat.color.set('#ffffff');
+      this.groundMat.map = this.groundTex;
+      this.groundMat.needsUpdate = true;
+      this.groundMesh.position.set(80, 0, -560);
+      this.skyDome.position.set(0, 0, 0);
+    }
+  }
+
   public applyTheme(theme: TrackTheme): void {
-    this.scene.fog = new THREE.Fog(theme.fogColor, theme.fogNear, theme.fogFar);
+    this.fog.color.set(theme.fogColor);
+    this.fog.near = theme.fogNear;
+    this.fog.far = theme.fogFar;
 
     this.sunOffsetDir.set(theme.sunDir[0], theme.sunDir[1], theme.sunDir[2]).normalize();
     this.skyMat.uniforms.sunDir.value.copy(this.sunOffsetDir);
@@ -175,16 +210,80 @@ export class StadiumEnvironment {
 
     this.arenaGlowMat.color.set(theme.arenaGlow);
 
-    const nextTex = createGroundGridTexture(
-      theme.groundBase,
-      theme.groundAlt,
-      theme.groundLine,
-      theme.groundMajor
-    );
-    this.groundMat.map = nextTex;
-    this.groundMat.needsUpdate = true;
-    this.groundTex.dispose();
-    this.groundTex = nextTex;
+    if (this.endlessMode) {
+      this.groundMat.color.set(theme.groundBase);
+    } else {
+      this.groundMat.color.set('#ffffff');
+      const nextTex = createGroundGridTexture(
+        theme.groundBase,
+        theme.groundAlt,
+        theme.groundLine,
+        theme.groundMajor
+      );
+      this.groundMat.map = nextTex;
+      this.groundMat.needsUpdate = true;
+      this.groundTex.dispose();
+      this.groundTex = nextTex;
+    }
+  }
+
+  public applyBlendedTheme(from: TrackTheme, to: TrackTheme, alpha: number): void {
+    const t = THREE.MathUtils.clamp(alpha, 0, 1);
+
+    this.tmpColA.set(from.skyHorizon);
+    this.tmpColB.set(to.skyHorizon);
+    this.skyMat.uniforms.skyHorizon.value.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpColA.set(from.skyMid);
+    this.tmpColB.set(to.skyMid);
+    this.skyMat.uniforms.skyMid.value.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpColA.set(from.skyZenith);
+    this.tmpColB.set(to.skyZenith);
+    this.skyMat.uniforms.skyZenith.value.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpColA.set(from.sunColor);
+    this.tmpColB.set(to.sunColor);
+    this.skyMat.uniforms.sunCol.value.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpDirA.set(from.sunDir[0], from.sunDir[1], from.sunDir[2]).normalize();
+    this.tmpDirB.set(to.sunDir[0], to.sunDir[1], to.sunDir[2]).normalize();
+    this.sunOffsetDir.lerpVectors(this.tmpDirA, this.tmpDirB, t);
+    if (this.sunOffsetDir.lengthSq() < 1e-6) {
+      this.sunOffsetDir.set(0.45, 0.65, -0.55);
+    }
+    this.sunOffsetDir.normalize();
+    this.sunOffsetDir.y = Math.max(0.18, this.sunOffsetDir.y);
+    this.sunOffsetDir.normalize();
+    this.skyMat.uniforms.sunDir.value.copy(this.sunOffsetDir);
+
+    this.tmpColA.set(from.fogColor);
+    this.tmpColB.set(to.fogColor);
+    this.fog.color.lerpColors(this.tmpColA, this.tmpColB, t);
+    this.fog.near = THREE.MathUtils.lerp(from.fogNear, to.fogNear, t);
+    this.fog.far = THREE.MathUtils.lerp(from.fogFar, to.fogFar, t);
+
+    this.tmpColA.set(from.hemiSky);
+    this.tmpColB.set(to.hemiSky);
+    this.hemiLight.color.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpColA.set(from.hemiGround);
+    this.tmpColB.set(to.hemiGround);
+    this.hemiLight.groundColor.lerpColors(this.tmpColA, this.tmpColB, t);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(from.hemiIntensity, to.hemiIntensity, t);
+
+    this.tmpColA.set(from.sunColor);
+    this.tmpColB.set(to.sunColor);
+    this.sunLight.color.lerpColors(this.tmpColA, this.tmpColB, t);
+    this.sunLight.intensity = THREE.MathUtils.lerp(from.sunIntensity, to.sunIntensity, t);
+
+    this.tmpColA.set(from.arenaGlow);
+    this.tmpColB.set(to.arenaGlow);
+    this.arenaGlowMat.color.lerpColors(this.tmpColA, this.tmpColB, t);
+
+    this.tmpColA.set(from.groundBase);
+    this.tmpColB.set(to.groundBase);
+    this.groundMat.color.lerpColors(this.tmpColA, this.tmpColB, t);
   }
 
   private buildArenaArchitecture(): void {
@@ -207,14 +306,14 @@ export class StadiumEnvironment {
     const canopy = new THREE.Mesh(canopyGeo, steelMat);
     canopy.rotation.x = Math.PI / 2;
     canopy.position.set(center.x, 190, center.z);
-    this.group.add(canopy);
+    this.arenaGroup.add(canopy);
 
     // Inner glowing rim
     const glowRingGeo = new THREE.TorusGeometry(radius - 22, 2.8, 6, 64);
     const glowRing = new THREE.Mesh(glowRingGeo, this.arenaGlowMat);
     glowRing.rotation.x = Math.PI / 2;
     glowRing.position.set(center.x, 185, center.z);
-    this.group.add(glowRing);
+    this.arenaGroup.add(glowRing);
 
     // 16 Giant Stadium Rib Arches & Floodlight Masts
     const pillarGeo = new THREE.BoxGeometry(22, 210, 28);
@@ -229,23 +328,33 @@ export class StadiumEnvironment {
       const pillar = new THREE.Mesh(pillarGeo, darkSteelMat);
       pillar.position.set(x, 105, z);
       pillar.lookAt(center.x, 105, center.z);
-      this.group.add(pillar);
+      this.arenaGroup.add(pillar);
 
       if (i % 2 === 0) {
         const mast = new THREE.Mesh(mastGeo, steelMat);
         mast.position.set(x * 0.98 + center.x * 0.02, 135, z * 0.98 + center.z * 0.02);
         mast.lookAt(center.x, 135, center.z);
-        this.group.add(mast);
+        this.arenaGroup.add(mast);
 
         const head = new THREE.Mesh(lightHeadGeo, this.arenaGlowMat);
         head.position.set(x * 0.96 + center.x * 0.04, 265, z * 0.96 + center.z * 0.04);
         head.lookAt(center.x, 40, center.z);
-        this.group.add(head);
+        this.arenaGroup.add(head);
       }
     }
   }
 
   public update(carPos: THREE.Vector3): void {
+    if (this.endlessMode) {
+      this.skyDome.position.copy(carPos);
+      const tileSize = 4600 / 160;
+      this.groundMesh.position.set(
+        Math.round(carPos.x / tileSize) * tileSize,
+        0,
+        Math.round(carPos.z / tileSize) * tileSize
+      );
+    }
+
     // Keep directional shadow frustum centered near the player car along active sun direction
     this.sunLight.position.set(
       carPos.x + this.sunOffsetDir.x * 240,

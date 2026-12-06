@@ -17,7 +17,7 @@ import {
 } from '../types';
 import { SharedGhostInfo } from '../net/SharedGhost';
 import { ReplayCameraMode } from '../scene/ReplayController';
-import { isValidTrackId, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
+import { isValidTrackId, STANDARD_TRACK_PRESETS, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
 import {
   COLOR_STORAGE_KEY,
   ExportBackupOptions,
@@ -93,6 +93,7 @@ export class HudManager {
   private readonly badgeAirbrake = document.getElementById('badge-airbrake')!;
 
   private readonly lapTimerEl = document.getElementById('lap-timer')!;
+  private readonly endlessDistBadgeEl = document.getElementById('endless-dist-badge')!;
   private readonly cpBadgeEl = document.getElementById('cp-badge')!;
   private readonly practiceBadgeEl = document.getElementById('practice-badge')!;
   private readonly sharedGhostBanner = document.getElementById('shared-ghost-banner')!;
@@ -103,6 +104,7 @@ export class HudManager {
   private readonly btnCloseSharedGhost = document.getElementById('btn-close-shared-ghost')!;
   private readonly splitToastEl = document.getElementById('split-toast')!;
   private readonly countdownEl = document.getElementById('countdown-banner')!;
+  private readonly pbLabelEl = document.getElementById('pb-label');
   private readonly pbTimeEl = document.getElementById('pb-time')!;
   private readonly btnShareGhost = document.getElementById('btn-share-ghost')!;
   private readonly btnTogglePbGhost = document.getElementById('btn-toggle-pb-ghost')!;
@@ -122,6 +124,12 @@ export class HudManager {
   private cpSplitActive = false;
   private lastCpCount = 0;
   private lastTotalCps = 4;
+
+  // Endless Survival HUD state
+  private endlessMode = false;
+  private endlessBonusTimer: number | null = null;
+  private endlessBonusActive = false;
+  private lastEndlessCpCount = 0;
 
   // Replay Control Bar UI
   private readonly replayBar = document.getElementById('replay-bar')!;
@@ -153,10 +161,12 @@ export class HudManager {
   private readonly btnStartRace = document.getElementById('btn-start-race')!;
 
   private readonly finishModal = document.getElementById('finish-modal')!;
+  private readonly finishTitleEl = document.getElementById('finish-title')!;
   private readonly finishTimeEl = document.getElementById('finish-personal-time')!;
   private readonly finishNewPbEl = document.getElementById('finish-new-pb')!;
   private readonly finishPracticeNoteEl = document.getElementById('finish-practice-note')!;
   private readonly finishGhostDeltaEl = document.getElementById('finish-ghost-delta')!;
+  private readonly btnRestartLap = document.getElementById('btn-restart-lap')!;
   private readonly btnFinishShareGhost = document.getElementById('btn-finish-share-ghost')!;
   private readonly rankTbody = document.getElementById('rank-tbody')!;
   private readonly btnFinishSync = document.getElementById('btn-finish-sync')!;
@@ -187,6 +197,7 @@ export class HudManager {
   private readonly btnShowLeaderboard = document.getElementById('btn-show-leaderboard')!;
 
   // Custom Cup Mode UI (Scheme B Setup Modal + Scheme A Broadcast Settlement/Podium)
+  private readonly cupSummaryStripEl = document.getElementById('cup-summary-strip')!;
   private readonly cupSummaryText = document.getElementById('cup-summary-text')!;
   private readonly btnOpenCupSetup = document.getElementById('btn-open-cup-setup') as HTMLButtonElement;
   private readonly cupLiveActions = document.getElementById('cup-live-actions')!;
@@ -322,7 +333,6 @@ export class HudManager {
     const btnJoin = document.getElementById('btn-join-room')!;
     const btnCopy = document.getElementById('btn-copy-code')!;
     const btnLeave = document.getElementById('btn-leave-room')!;
-    const btnRestart = document.getElementById('btn-restart-lap')!;
 
     this.netStatusEl.addEventListener('click', () => {
       blurBtn(this.netStatusEl);
@@ -390,8 +400,8 @@ export class HudManager {
       callbacks.onStartRace();
     });
 
-    btnRestart.addEventListener('click', () => {
-      blurBtn(btnRestart);
+    this.btnRestartLap.addEventListener('click', () => {
+      blurBtn(this.btnRestartLap);
       this.hideFinishModal();
       callbacks.onRestartLap();
     });
@@ -938,7 +948,7 @@ export class HudManager {
       this.backupImportTracksEl.innerHTML = '';
 
       let anyCheckable = false;
-      for (const preset of TRACK_PRESETS) {
+      for (const preset of STANDARD_TRACK_PRESETS) {
         const entry = backup.tracks[preset.id];
         if (!entry) continue;
         anyCheckable = true;
@@ -1269,9 +1279,42 @@ export class HudManager {
 
   public setCanShareGhost(canShare: boolean): void {
     this.canShareGhostCache = canShare;
-    this.btnShareGhost.classList.toggle('hidden', !canShare);
-    this.btnFinishShareGhost.classList.toggle('hidden', !canShare);
-    this.btnFinishReplay.classList.toggle('hidden', !canShare);
+    const show = canShare && !this.endlessMode;
+    this.btnShareGhost.classList.toggle('hidden', !show);
+    this.btnFinishShareGhost.classList.toggle('hidden', !show);
+    this.btnFinishReplay.classList.toggle('hidden', !show);
+  }
+
+  public setEndlessMode(enabled: boolean): void {
+    this.endlessMode = enabled;
+    this.endlessDistBadgeEl.classList.toggle('hidden', !enabled);
+    this.btnTogglePbGhost.classList.toggle('hidden', enabled);
+    this.btnToggleInputOverlay.classList.toggle('hidden', enabled);
+    this.btnShareGhost.classList.toggle('hidden', enabled || !this.canShareGhostCache);
+    if (enabled) {
+      this.inputOverlayRow.classList.add('hidden');
+      this.cupSetupModal.classList.add('hidden');
+    }
+    this.btnStartRace.textContent = enabled ? '3-2-1 无尽同步发车' : '3-2-1 自由同步发车';
+    if (this.pbLabelEl) {
+      this.pbLabelEl.textContent = enabled ? 'BEST' : 'PB';
+    }
+    this.lapTimerEl.classList.remove('endless-danger');
+    this.cpBadgeEl.classList.remove('endless-bonus');
+    if (this.endlessBonusTimer !== null) {
+      window.clearTimeout(this.endlessBonusTimer);
+      this.endlessBonusTimer = null;
+    }
+    this.endlessBonusActive = false;
+    this.syncCupControlsUi();
+  }
+
+  public setEndlessBestDistance(meters: number | null): void {
+    if (!this.endlessMode) return;
+    this.pbTimeEl.textContent =
+      meters !== null && Number.isFinite(meters) && meters > 0
+        ? `${Math.floor(meters).toLocaleString('en-US')} m`
+        : '-- m';
   }
 
   public setSharedGhostBanner(info: SharedGhostInfo | null): void {
@@ -1307,15 +1350,9 @@ export class HudManager {
     return { ...this.currentTuning };
   }
 
-  public updateVehicle(t: VehicleTelemetry, lapTimeMs: number, cpCount: number, totalCps: number): void {
-    this.lastCpCount = cpCount;
-    this.lastTotalCps = totalCps;
+  private updateTelemetryDisplay(t: VehicleTelemetry): void {
     this.speedNumEl.textContent = String(Math.round(t.speedKmh));
     this.gearEl.textContent = String(t.gear);
-    this.lapTimerEl.textContent = formatTimeMs(lapTimeMs);
-    if (!this.cpSplitActive) {
-      this.cpBadgeEl.textContent = `CP ${cpCount} / ${totalCps}`;
-    }
 
     const normRpm = Math.max(0, Math.min(1, (t.rpm - 1100) / 7600));
     const litCount = Math.round(normRpm * this.rpmSegments.length);
@@ -1330,6 +1367,76 @@ export class HudManager {
     this.badgeDrift.classList.toggle('hidden', !t.isDrifting);
     this.badgeBoost.classList.toggle('hidden', !t.isBoosting);
     this.badgeAirbrake.classList.toggle('hidden', !t.isAirBraking);
+  }
+
+  public updateVehicle(t: VehicleTelemetry, lapTimeMs: number, cpCount: number, totalCps: number): void {
+    this.lastCpCount = cpCount;
+    this.lastTotalCps = totalCps;
+    this.updateTelemetryDisplay(t);
+    this.lapTimerEl.textContent = formatTimeMs(lapTimeMs);
+    if (!this.cpSplitActive) {
+      this.cpBadgeEl.textContent = `CP ${cpCount} / ${totalCps}`;
+    }
+  }
+
+  public updateEndlessHud(
+    t: VehicleTelemetry,
+    remainingMs: number,
+    distanceMeters: number,
+    cpCount: number,
+    _biomeName?: string
+  ): void {
+    this.lastEndlessCpCount = cpCount;
+    this.updateTelemetryDisplay(t);
+
+    const clampedMs = Math.max(0, remainingMs);
+    const sec = clampedMs / 1000;
+    this.lapTimerEl.textContent = clampedMs < 5000 ? `${sec.toFixed(2)}s` : `${sec.toFixed(1)}s`;
+    this.lapTimerEl.classList.toggle('endless-danger', remainingMs < 5000);
+
+    this.endlessDistBadgeEl.textContent = `${Math.floor(Math.max(0, distanceMeters)).toLocaleString('en-US')} m`;
+    if (!this.endlessBonusActive) {
+      this.cpBadgeEl.textContent = `CP ${cpCount}`;
+    }
+  }
+
+  public showEndlessTimeBonus(bonusSec: number, cpCount: number): void {
+    this.lastEndlessCpCount = cpCount;
+    if (this.endlessBonusTimer !== null) {
+      window.clearTimeout(this.endlessBonusTimer);
+    }
+    const bonusText = `+${bonusSec.toFixed(0)}s`;
+    this.endlessBonusActive = true;
+    this.cpBadgeEl.textContent = bonusText;
+    this.cpBadgeEl.classList.remove('split-faster', 'split-slower');
+    this.cpBadgeEl.classList.add('endless-bonus');
+
+    this.endlessBonusTimer = window.setTimeout(() => {
+      this.endlessBonusTimer = null;
+      this.endlessBonusActive = false;
+      this.cpBadgeEl.classList.remove('endless-bonus');
+      if (this.endlessMode) {
+        this.cpBadgeEl.textContent = `CP ${this.lastEndlessCpCount}`;
+      }
+    }, 1400);
+
+    if (this.splitHideTimer !== null) {
+      window.clearTimeout(this.splitHideTimer);
+    }
+    this.splitToastEl.classList.remove(
+      'hidden',
+      'faster',
+      'slower',
+      'neutral',
+      'practice-save',
+      'practice-load',
+      'practice-warn'
+    );
+    this.splitToastEl.classList.add('faster');
+    this.splitToastEl.textContent = `${bonusText} · CP ${cpCount}`;
+    this.splitHideTimer = window.setTimeout(() => {
+      this.splitToastEl.classList.add('hidden');
+    }, 1600);
   }
 
   public setSpectateHud(info: SpectateHudInfo | null): void {
@@ -1396,9 +1503,16 @@ export class HudManager {
       window.clearTimeout(this.cpSplitTimer);
       this.cpSplitTimer = null;
     }
+    if (this.endlessBonusTimer !== null) {
+      window.clearTimeout(this.endlessBonusTimer);
+      this.endlessBonusTimer = null;
+    }
     this.cpSplitActive = false;
-    this.cpBadgeEl.classList.remove('split-faster', 'split-slower');
-    this.cpBadgeEl.textContent = `CP ${this.lastCpCount} / ${this.lastTotalCps}`;
+    this.endlessBonusActive = false;
+    this.cpBadgeEl.classList.remove('split-faster', 'split-slower', 'endless-bonus');
+    this.cpBadgeEl.textContent = this.endlessMode
+      ? `CP ${this.lastEndlessCpCount}`
+      : `CP ${this.lastCpCount} / ${this.lastTotalCps}`;
   }
 
   public showSplit(deltaMs: number | null, _cpLabel: string): void {
@@ -1608,7 +1722,12 @@ export class HudManager {
 
       const time = document.createElement('span');
       time.className = 'player-time';
-      time.textContent = p.finishTimeMs !== null ? formatTimeMs(p.finishTimeMs) : `CP ${p.cpIndex}`;
+      if (this.endlessMode) {
+        const dist = Math.floor(Math.max(0, p.endlessDistance ?? p.progress ?? 0));
+        time.textContent = `${dist.toLocaleString('en-US')} m${p.endlessEliminated ? ' · OUT' : ''}`;
+      } else {
+        time.textContent = p.finishTimeMs !== null ? formatTimeMs(p.finishTimeMs) : `CP ${p.cpIndex}`;
+      }
 
       if (this.cupStateCache.active) {
         const pts = document.createElement('span');
@@ -1705,6 +1824,7 @@ export class HudManager {
     this.btnCupCdInc.disabled = !canEditConfig;
 
     // Slim HUD active-cup controls (Host only when cup is running)
+    this.cupSummaryStripEl.classList.toggle('hidden', this.endlessMode);
     this.cupLiveActions.classList.toggle('hidden', !(isHost && active));
     this.btnForceEndRound.classList.toggle('hidden', !(isHost && active && phase === 'racing'));
     this.btnResetCup.classList.toggle('hidden', !(isHost && active));
@@ -1928,9 +2048,13 @@ export class HudManager {
     isPracticeRun = false,
     sharedGhostCompare: { name: string; deltaMs: number } | null = null
   ): void {
+    this.finishTitleEl.textContent = 'FINISH!';
     this.finishTimeEl.textContent = formatTimeMs(personalTimeMs);
+    this.finishNewPbEl.textContent = 'NEW PERSONAL BEST!';
     this.finishNewPbEl.classList.toggle('hidden', !isNewPb || isPracticeRun);
     this.finishPracticeNoteEl.classList.toggle('hidden', !isPracticeRun);
+    this.btnRestartLap.textContent = '重跑本圈 (Backspace)';
+    this.btnFinishReplay.classList.toggle('hidden', !this.canShareGhostCache);
     this.btnFinishShareGhost.classList.toggle('hidden', !this.canShareGhostCache);
     if (sharedGhostCompare) {
       const sec = sharedGhostCompare.deltaMs / 1000;
@@ -1947,6 +2071,60 @@ export class HudManager {
     this.btnFinishSync.classList.toggle('hidden', !(this.isHostCache && this.roomCodeCache));
     this.updateLeaderboard(players);
     this.finishModal.classList.remove('hidden');
+  }
+
+  public showEndlessFinishModal(
+    distanceMeters: number,
+    _cpCount: number,
+    isNewBest: boolean,
+    players: RoomPlayerInfo[]
+  ): void {
+    this.finishTitleEl.textContent = 'TIME UP!';
+    this.finishTimeEl.textContent = `${Math.floor(Math.max(0, distanceMeters)).toLocaleString('en-US')} m`;
+    this.finishNewPbEl.textContent = 'NEW BEST DISTANCE!';
+    this.finishNewPbEl.classList.toggle('hidden', !isNewBest);
+    this.finishPracticeNoteEl.classList.add('hidden');
+    this.finishGhostDeltaEl.classList.add('hidden');
+    this.btnFinishReplay.classList.add('hidden');
+    this.btnFinishShareGhost.classList.add('hidden');
+    this.btnRestartLap.textContent = '再来一局 (Backspace)';
+    this.btnFinishSync.classList.toggle('hidden', !(this.isHostCache && this.roomCodeCache));
+    this.updateEndlessLeaderboard(players);
+    this.finishModal.classList.remove('hidden');
+  }
+
+  public updateEndlessLeaderboard(players: RoomPlayerInfo[]): void {
+    const getDist = (p: RoomPlayerInfo) => Math.max(0, p.endlessDistance ?? p.progress ?? 0);
+    const sorted = [...players].sort((a, b) => getDist(b) - getDist(a));
+    const bestDist = sorted.length > 0 ? Math.floor(getDist(sorted[0])) : 0;
+
+    this.rankTbody.innerHTML = '';
+    sorted.forEach((p, idx) => {
+      const distFloor = Math.floor(getDist(p));
+      const tr = document.createElement('tr');
+      const rankTd = document.createElement('td');
+      rankTd.textContent = String(idx + 1);
+
+      const nameTd = document.createElement('td');
+      const dot = document.createElement('span');
+      dot.className = 'player-dot';
+      dot.style.background = p.color;
+      nameTd.append(dot, document.createTextNode(` ${p.slot + 1}P ${p.name}`));
+
+      const timeTd = document.createElement('td');
+      timeTd.textContent = `${distFloor.toLocaleString('en-US')} m · CP ${p.cpIndex}${p.endlessEliminated ? '' : ' (存活)'}`;
+
+      const gapTd = document.createElement('td');
+      if (idx === 0) {
+        gapTd.textContent = 'BEST';
+      } else {
+        const gap = Math.max(0, bestDist - distFloor);
+        gapTd.textContent = `-${gap.toLocaleString('en-US')} m`;
+      }
+
+      tr.append(rankTd, nameTd, timeTd, gapTd);
+      this.rankTbody.appendChild(tr);
+    });
   }
 
   public updateLeaderboard(players: RoomPlayerInfo[]): void {

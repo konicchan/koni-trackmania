@@ -38,10 +38,13 @@ export const MASK_WALL = 2;   // wall
 
 export class TrackCollider {
   private readonly cellSize = 12;
-  private readonly tris: ColliderTri[] = [];
+  private readonly tris: (ColliderTri | null)[] = [];
   private readonly grid = new Map<number, number[]>();
   private stamp = 1;
-  private readonly visited: Int32Array;
+  private visited = new Int32Array(256);
+  private triChunkId = new Int32Array(256);
+  private readonly freeTriIds: number[] = [];
+  private readonly chunkMeta = new Map<number, { triIds: number[]; cells: number[] }>();
 
   // Scratch vectors to keep queries allocation-free
   private readonly e1 = new THREE.Vector3();
@@ -58,11 +61,45 @@ export class TrackCollider {
   private readonly sweepStart = new THREE.Vector3();
   private readonly sweepDir = new THREE.Vector3();
 
-  constructor(track: StadiumTrack) {
-    for (const [startIdx, endIdx] of track.sectionSampleRanges) {
+  constructor(track?: StadiumTrack) {
+    this.triChunkId.fill(-1);
+    if (track) {
+      this.addChunk(0, track.samples, track.sectionSampleRanges);
+    }
+  }
+
+  private ensureCapacity(requiredLength: number): void {
+    if (requiredLength <= this.visited.length) return;
+    let nextCap = this.visited.length;
+    while (nextCap < requiredLength) {
+      nextCap *= 2;
+    }
+    const nextVisited = new Int32Array(nextCap);
+    nextVisited.set(this.visited);
+    this.visited = nextVisited;
+
+    const nextChunkId = new Int32Array(nextCap);
+    nextChunkId.fill(-1);
+    nextChunkId.set(this.triChunkId);
+    this.triChunkId = nextChunkId;
+  }
+
+  public addChunk(
+    chunkId: number,
+    samples: TrackSample[],
+    sectionSampleRanges: [number, number][]
+  ): void {
+    if (this.chunkMeta.has(chunkId)) {
+      this.removeChunk(chunkId);
+    }
+
+    const triIds: number[] = [];
+    const touchedCells = new Set<number>();
+
+    for (const [startIdx, endIdx] of sectionSampleRanges) {
       for (let i = startIdx; i < endIdx; i++) {
-        const a = track.samples[i];
-        const b = track.samples[i + 1];
+        const a = samples[i];
+        const b = samples[i + 1];
 
         const surface: SurfaceType = a.isBoost && b.isBoost ? 'boost' : 'road';
 
@@ -79,7 +116,10 @@ export class TrackCollider {
           0,
           0,
           surface,
-          true
+          true,
+          chunkId,
+          triIds,
+          touchedCells
         );
 
         // Curbs (driveable beveled shoulders)
@@ -96,7 +136,10 @@ export class TrackCollider {
             0.08,
             0.0,
             'curb',
-            true
+            true,
+            chunkId,
+            triIds,
+            touchedCells
           );
           this.addRibbonQuad(
             a,
@@ -110,7 +153,10 @@ export class TrackCollider {
             0.0,
             0.08,
             'curb',
-            true
+            true,
+            chunkId,
+            triIds,
+            touchedCells
           );
         }
 
@@ -120,20 +166,87 @@ export class TrackCollider {
         if (a.hasWall && b.hasWall) {
           const leftInA = a.right.clone();
           const leftInB = b.right.clone();
-          this.addWallQuad(a, b, -a.halfWidth - 0.92, -b.halfWidth - 0.92, -0.6, 3.4, leftInA, leftInB);
+          this.addWallQuad(
+            a,
+            b,
+            -a.halfWidth - 0.92,
+            -b.halfWidth - 0.92,
+            -0.6,
+            3.4,
+            leftInA,
+            leftInB,
+            chunkId,
+            triIds,
+            touchedCells
+          );
 
           const rightInA = a.right.clone().negate();
           const rightInB = b.right.clone().negate();
-          this.addWallQuad(a, b, a.halfWidth + 0.92, b.halfWidth + 0.92, -0.6, 3.4, rightInA, rightInB);
+          this.addWallQuad(
+            a,
+            b,
+            a.halfWidth + 0.92,
+            b.halfWidth + 0.92,
+            -0.6,
+            3.4,
+            rightInA,
+            rightInB,
+            chunkId,
+            triIds,
+            touchedCells
+          );
         }
       }
     }
 
-    this.visited = new Int32Array(this.tris.length);
+    this.chunkMeta.set(chunkId, { triIds, cells: Array.from(touchedCells) });
+  }
+
+  public removeChunk(chunkId: number): void {
+    const meta = this.chunkMeta.get(chunkId);
+    if (!meta) return;
+
+    for (let c = 0; c < meta.cells.length; c++) {
+      const cellKey = meta.cells[c];
+      const bucket = this.grid.get(cellKey);
+      if (!bucket) continue;
+
+      let write = 0;
+      for (let i = 0; i < bucket.length; i++) {
+        const idx = bucket[i];
+        if (this.triChunkId[idx] !== chunkId) {
+          bucket[write++] = idx;
+        }
+      }
+      if (write === 0) {
+        this.grid.delete(cellKey);
+      } else {
+        bucket.length = write;
+      }
+    }
+
+    for (let i = 0; i < meta.triIds.length; i++) {
+      const triIdx = meta.triIds[i];
+      this.tris[triIdx] = null;
+      this.triChunkId[triIdx] = -1;
+      this.freeTriIds.push(triIdx);
+    }
+
+    this.chunkMeta.delete(chunkId);
+  }
+
+  public clear(): void {
+    this.tris.length = 0;
+    this.grid.clear();
+    this.freeTriIds.length = 0;
+    this.chunkMeta.clear();
+    this.triChunkId.fill(-1);
+    this.visited.fill(0);
+    this.stamp = 1;
   }
 
   private hashCell(cx: number, cz: number): number {
-    return ((cx + 2048) << 12) ^ (cz + 2048);
+    return (cx + 33554432) * 67108864 + (cz + 33554432);
   }
 
   private addWallQuad(
@@ -144,15 +257,18 @@ export class TrackCollider {
     hLow: number,
     hHigh: number,
     inwardA: THREE.Vector3,
-    inwardB: THREE.Vector3
+    inwardB: THREE.Vector3,
+    chunkId: number,
+    triIds: number[],
+    touchedCells: Set<number>
   ): void {
     const aBot = a.pos.clone().addScaledVector(a.right, aOff).addScaledVector(a.up, hLow);
     const aTop = a.pos.clone().addScaledVector(a.right, aOff).addScaledVector(a.up, hHigh);
     const bBot = b.pos.clone().addScaledVector(b.right, bOff).addScaledVector(b.up, hLow);
     const bTop = b.pos.clone().addScaledVector(b.right, bOff).addScaledVector(b.up, hHigh);
 
-    this.addTri(aBot, aTop, bBot, inwardA, inwardA, inwardB, 'wall', true);
-    this.addTri(aTop, bTop, bBot, inwardA, inwardB, inwardB, 'wall', true);
+    this.addTri(aBot, aTop, bBot, inwardA, inwardA, inwardB, 'wall', true, chunkId, triIds, touchedCells);
+    this.addTri(aTop, bTop, bBot, inwardA, inwardB, inwardB, 'wall', true, chunkId, triIds, touchedCells);
   }
 
   private addRibbonQuad(
@@ -167,15 +283,18 @@ export class TrackCollider {
     bHL: number,
     bHR: number,
     surfaceType: SurfaceType,
-    smoothNormal: boolean
+    smoothNormal: boolean,
+    chunkId: number,
+    triIds: number[],
+    touchedCells: Set<number>
   ): void {
     const aL = a.pos.clone().addScaledVector(a.right, aOffL).addScaledVector(a.up, aHL);
     const aR = a.pos.clone().addScaledVector(a.right, aOffR).addScaledVector(a.up, aHR);
     const bL = b.pos.clone().addScaledVector(b.right, bOffL).addScaledVector(b.up, bHL);
     const bR = b.pos.clone().addScaledVector(b.right, bOffR).addScaledVector(b.up, bHR);
 
-    this.addTri(aL, aR, bL, a.up, a.up, b.up, surfaceType, smoothNormal);
-    this.addTri(aR, bR, bL, a.up, b.up, b.up, surfaceType, smoothNormal);
+    this.addTri(aL, aR, bL, a.up, a.up, b.up, surfaceType, smoothNormal, chunkId, triIds, touchedCells);
+    this.addTri(aR, bR, bL, a.up, b.up, b.up, surfaceType, smoothNormal, chunkId, triIds, touchedCells);
   }
 
   private addTri(
@@ -186,7 +305,10 @@ export class TrackCollider {
     nb: THREE.Vector3,
     nc: THREE.Vector3,
     surfaceType: SurfaceType,
-    smoothNormal: boolean
+    smoothNormal: boolean,
+    chunkId: number,
+    triIds: number[],
+    touchedCells: Set<number>
   ): void {
     const ab = new THREE.Vector3().subVectors(b, a);
     const ac = new THREE.Vector3().subVectors(c, a);
@@ -204,8 +326,7 @@ export class TrackCollider {
       ncx = nb.x; ncy = nb.y; ncz = nb.z;
     }
 
-    const triIdx = this.tris.length;
-    this.tris.push({
+    const tri: ColliderTri = {
       ax: a.x, ay: a.y, az: a.z,
       bx, by, bz,
       cx, cy, cz,
@@ -214,7 +335,21 @@ export class TrackCollider {
       ncx, ncy, ncz,
       surfaceType,
       smoothNormal,
-    });
+    };
+
+    let triIdx: number;
+    if (this.freeTriIds.length > 0) {
+      triIdx = this.freeTriIds.pop()!;
+      this.tris[triIdx] = tri;
+    } else {
+      triIdx = this.tris.length;
+      this.tris.push(tri);
+    }
+
+    this.ensureCapacity(triIdx + 1);
+    this.triChunkId[triIdx] = chunkId;
+    this.visited[triIdx] = 0;
+    triIds.push(triIdx);
 
     const minX = Math.floor(Math.min(a.x, bx, cx) / this.cellSize);
     const maxX = Math.floor(Math.max(a.x, bx, cx) / this.cellSize);
@@ -230,6 +365,7 @@ export class TrackCollider {
           this.grid.set(key, bucket);
         }
         bucket.push(triIdx);
+        touchedCells.add(key);
       }
     }
   }
@@ -254,6 +390,10 @@ export class TrackCollider {
     const minZ = Math.floor((Math.min(startZ, endZ) - 1.5) / this.cellSize);
     const maxZ = Math.floor((Math.max(startZ, endZ) + 1.5) / this.cellSize);
 
+    if (this.stamp >= 0x7fffffff) {
+      this.visited.fill(0);
+      this.stamp = 0;
+    }
     const curStamp = ++this.stamp;
     let bestT = maxDist;
     let bestTri: ColliderTri | null = null;
@@ -271,6 +411,7 @@ export class TrackCollider {
           this.visited[triIdx] = curStamp;
 
           const tri = this.tris[triIdx];
+          if (!tri) continue;
           const isWall = tri.surfaceType === 'wall';
           if (isWall && !(mask & MASK_WALL)) continue;
           if (!isWall && !(mask & MASK_GROUND)) continue;
@@ -455,6 +596,10 @@ export class TrackCollider {
   ): number {
     const cx = Math.floor(point.x / this.cellSize);
     const cz = Math.floor(point.z / this.cellSize);
+    if (this.stamp >= 0x7fffffff) {
+      this.visited.fill(0);
+      this.stamp = 0;
+    }
     const curStamp = ++this.stamp;
 
     let bestDepth = 0;
@@ -471,6 +616,7 @@ export class TrackCollider {
           this.visited[triIdx] = curStamp;
 
           const tri = this.tris[triIdx];
+          if (!tri) continue;
           if (tri.surfaceType === 'wall') continue;
 
           this.tmpA.set(tri.ax, tri.ay, tri.az);

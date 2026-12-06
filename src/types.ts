@@ -128,6 +128,8 @@ export interface RoomPlayerInfo {
   finishTimeMs: number | null;
   cpIndex: number;
   progress: number;
+  endlessDistance?: number;
+  endlessEliminated?: boolean;
 }
 
 export type CupFinishRule = 'instant' | 'countdown' | 'wait_all';

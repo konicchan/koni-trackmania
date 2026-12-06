@@ -84,6 +84,11 @@ export class VehiclePhysics {
   private shiftDipTimer = 0;
   private rpm = 1200;
   private tuning: VehicleTuning = { ...DEFAULT_TUNING };
+  private endlessSpeedScale = 1.0;
+
+  public setEndlessSpeedScale(scale: number): void {
+    this.endlessSpeedScale = THREE.MathUtils.clamp(scale, 1.0, 1.25);
+  }
 
   public setTuning(partial: Partial<VehicleTuning>): void {
     this.tuning = {
@@ -367,7 +372,8 @@ export class VehiclePhysics {
     const speedKmh = speed * 3.6;
 
     // Speed-sensitive steering angle limit scaled by real-time Steering Sensitivity tuning
-    const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / (85 * this.tuning.topSpeed), 0, 1);
+    const effTopSpeed = this.tuning.topSpeed * this.endlessSpeedScale;
+    const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / (85 * effTopSpeed), 0, 1);
     const maxSteer = Math.min(
       0.78,
       THREE.MathUtils.lerp(0.56, 0.22, Math.pow(speedFactor, 0.85)) * this.tuning.steeringSensitivity
@@ -527,9 +533,9 @@ export class VehiclePhysics {
           }
         } else {
           if (activeInput.throttle > 0.05) {
-            const topSpeedRef = 80.5 * this.tuning.topSpeed;
+            const topSpeedRef = 80.5 * effTopSpeed;
             const accelCurve = THREE.MathUtils.clamp(1 - Math.max(0, forwardSpeed) / topSpeedRef, 0.16, 1.0);
-            const driveScale = 0.85 + 0.15 * this.tuning.topSpeed;
+            const driveScale = 0.85 + 0.15 * effTopSpeed;
             longForce += activeInput.throttle * 4600 * driveScale * (0.45 + 0.85 * accelCurve);
           }
 
@@ -561,7 +567,7 @@ export class VehiclePhysics {
 
       // Boost Pad surge (pushes past normal top speed up to ~350 km/h * topSpeed)
       if (this.boostTimer > 0) {
-        const boostFade = THREE.MathUtils.clamp(1 - Math.max(0, forwardSpeed) / (98 * this.tuning.topSpeed), 0.15, 1.0);
+        const boostFade = THREE.MathUtils.clamp(1 - Math.max(0, forwardSpeed) / (98 * effTopSpeed), 0.15, 1.0);
         const roadFwd = this.forward.clone().addScaledVector(avgNormal, -this.forward.dot(avgNormal)).normalize();
         this.forceAccum.addScaledVector(roadFwd, 21500 * boostFade);
       }
@@ -619,7 +625,7 @@ export class VehiclePhysics {
     }
 
     // Quadratic Aerodynamic Drag (inversely scaled with topSpeed^2 so top speed tuning scales true ceiling)
-    const dragCoeff = 0.24 / (this.tuning.topSpeed * this.tuning.topSpeed);
+    const dragCoeff = 0.24 / (effTopSpeed * effTopSpeed);
     const aeroDrag = dragCoeff * speed * speed + 1.8 * speed;
     if (speed > 0.01) {
       this.forceAccum.addScaledVector(this.velocity, -aeroDrag / speed);

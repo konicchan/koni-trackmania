@@ -1,24 +1,42 @@
-export type TrackId =
+import * as THREE from 'three';
+
+export type StandardTrackId =
   | 'classic_stadium'
   | 'tech_ribbon'
   | 'fullspeed_horizon'
   | 'skyway_spiral'
   | 'rollercoaster_rush';
 
+export type TrackId = StandardTrackId | 'endless_survival';
+
 export const DEFAULT_TRACK_ID: TrackId = 'classic_stadium';
+export const ENDLESS_TRACK_ID: TrackId = 'endless_survival';
 
 export interface TrackPresetMeta {
   id: TrackId;
   name: string;
 }
 
-export const TRACK_PRESETS: readonly TrackPresetMeta[] = [
+export const STANDARD_TRACK_PRESETS: readonly TrackPresetMeta[] = [
   { id: 'classic_stadium', name: '经典' },
   { id: 'tech_ribbon', name: '立交' },
   { id: 'fullspeed_horizon', name: '天际线' },
   { id: 'skyway_spiral', name: '极地' },
   { id: 'rollercoaster_rush', name: '峡谷' },
 ] as const;
+
+export const TRACK_PRESETS: readonly TrackPresetMeta[] = [
+  ...STANDARD_TRACK_PRESETS,
+  { id: ENDLESS_TRACK_ID, name: '无尽生存' },
+] as const;
+
+export function isStandardTrackId(value: unknown): value is StandardTrackId {
+  return typeof value === 'string' && STANDARD_TRACK_PRESETS.some((p) => p.id === value);
+}
+
+export function isEndlessTrackId(id: TrackId): boolean {
+  return id === ENDLESS_TRACK_ID;
+}
 
 export function isValidTrackId(value: unknown): value is TrackId {
   return typeof value === 'string' && TRACK_PRESETS.some((p) => p.id === value);
@@ -756,7 +774,161 @@ export function getTrackDefinition(id: TrackId): TrackDefinition {
     case 'rollercoaster_rush':
       return buildRollercoasterRushDef();
     case 'classic_stadium':
+    case 'endless_survival':
     default:
       return buildClassicStadiumDef();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Endless Mode 5-Biome Cycle & Smooth Theme Interpolation
+// ---------------------------------------------------------------------------
+
+export const ENDLESS_THEME_CYCLE: readonly TrackTheme[] = [
+  THEME_CLASSIC,
+  THEME_SUNSET,
+  THEME_NEON_NIGHT,
+  THEME_POLAR,
+  THEME_CANYON,
+];
+
+export const ENDLESS_THEME_NAMES: readonly string[] = [
+  '经典白昼',
+  '日落余晖',
+  '霓虹紫夜',
+  '极地冰雪',
+  '红岩峡谷',
+];
+
+export const ENDLESS_BIOME_SPAN = 900;
+export const ENDLESS_TRANSITION_SPAN = 200;
+
+export interface BiomeBlendResult {
+  fromIdx: number;
+  toIdx: number;
+  alpha: number;
+  fromTheme: TrackTheme;
+  toTheme: TrackTheme;
+  biomeName: string;
+}
+
+export function computeBiomeBlend(distanceMeters: number): BiomeBlendResult {
+  const d = Math.max(0, Number.isFinite(distanceMeters) ? distanceMeters : 0);
+  const count = ENDLESS_THEME_CYCLE.length;
+  const spanIdx = Math.floor(d / ENDLESS_BIOME_SPAN);
+  const fromIdx = ((spanIdx % count) + count) % count;
+  const toIdx = (fromIdx + 1) % count;
+  const localDist = d - spanIdx * ENDLESS_BIOME_SPAN;
+  const transitionStart = ENDLESS_BIOME_SPAN - ENDLESS_TRANSITION_SPAN;
+
+  let alpha = 0;
+  if (localDist > transitionStart && ENDLESS_TRANSITION_SPAN > 0) {
+    const raw = THREE.MathUtils.clamp((localDist - transitionStart) / ENDLESS_TRANSITION_SPAN, 0, 1);
+    alpha = raw * raw * (3 - 2 * raw);
+  }
+
+  return {
+    fromIdx,
+    toIdx,
+    alpha,
+    fromTheme: ENDLESS_THEME_CYCLE[fromIdx],
+    toTheme: ENDLESS_THEME_CYCLE[toIdx],
+    biomeName: alpha >= 0.5 ? ENDLESS_THEME_NAMES[toIdx] : ENDLESS_THEME_NAMES[fromIdx],
+  };
+}
+
+const _tmpColA = new THREE.Color();
+const _tmpColB = new THREE.Color();
+const _tmpDirA = new THREE.Vector3();
+const _tmpDirB = new THREE.Vector3();
+const RGBA_RE = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i;
+
+function parseRgba(str: string): [number, number, number, number] {
+  const m = RGBA_RE.exec(str.trim());
+  if (m) {
+    return [
+      Number(m[1]),
+      Number(m[2]),
+      Number(m[3]),
+      m[4] !== undefined ? Number(m[4]) : 1,
+    ];
+  }
+  _tmpColA.set(str);
+  return [
+    Math.round(_tmpColA.r * 255),
+    Math.round(_tmpColA.g * 255),
+    Math.round(_tmpColA.b * 255),
+    1,
+  ];
+}
+
+function lerpThemeColor(from: string, to: string, alpha: number): string {
+  if (from.trim().toLowerCase().startsWith('rgb') || to.trim().toLowerCase().startsWith('rgb')) {
+    const a = parseRgba(from);
+    const b = parseRgba(to);
+    const r = Math.round(THREE.MathUtils.lerp(a[0], b[0], alpha));
+    const g = Math.round(THREE.MathUtils.lerp(a[1], b[1], alpha));
+    const bl = Math.round(THREE.MathUtils.lerp(a[2], b[2], alpha));
+    const op = THREE.MathUtils.lerp(a[3], b[3], alpha);
+    return `rgba(${r}, ${g}, ${bl}, ${Number(op.toFixed(3))})`;
+  }
+  _tmpColA.set(from);
+  _tmpColB.set(to);
+  _tmpColA.lerp(_tmpColB, alpha);
+  return `#${_tmpColA.getHexString()}`;
+}
+
+export function buildInterpolatedTheme(from: TrackTheme, to: TrackTheme, alpha: number): TrackTheme {
+  const a = THREE.MathUtils.clamp(alpha, 0, 1);
+  if (a <= 1e-4) {
+    return { ...from, sunDir: [from.sunDir[0], from.sunDir[1], from.sunDir[2]] };
+  }
+  if (a >= 1 - 1e-4) {
+    return { ...to, sunDir: [to.sunDir[0], to.sunDir[1], to.sunDir[2]] };
+  }
+
+  _tmpDirA.set(from.sunDir[0], from.sunDir[1], from.sunDir[2]).normalize();
+  _tmpDirB.set(to.sunDir[0], to.sunDir[1], to.sunDir[2]).normalize();
+  _tmpDirA.lerp(_tmpDirB, a);
+  if (_tmpDirA.lengthSq() < 1e-6) {
+    _tmpDirA.set(0.3, 0.7, -0.5);
+  }
+  _tmpDirA.normalize();
+  if (_tmpDirA.y < 0.18) {
+    _tmpDirA.y = 0.18;
+    _tmpDirA.normalize();
+  }
+
+  return {
+    skyHorizon: lerpThemeColor(from.skyHorizon, to.skyHorizon, a),
+    skyMid: lerpThemeColor(from.skyMid, to.skyMid, a),
+    skyZenith: lerpThemeColor(from.skyZenith, to.skyZenith, a),
+    sunDir: [_tmpDirA.x, _tmpDirA.y, _tmpDirA.z],
+    sunColor: lerpThemeColor(from.sunColor, to.sunColor, a),
+    sunIntensity: THREE.MathUtils.lerp(from.sunIntensity, to.sunIntensity, a),
+    hemiSky: lerpThemeColor(from.hemiSky, to.hemiSky, a),
+    hemiGround: lerpThemeColor(from.hemiGround, to.hemiGround, a),
+    hemiIntensity: THREE.MathUtils.lerp(from.hemiIntensity, to.hemiIntensity, a),
+    fogColor: lerpThemeColor(from.fogColor, to.fogColor, a),
+    fogNear: THREE.MathUtils.lerp(from.fogNear, to.fogNear, a),
+    fogFar: THREE.MathUtils.lerp(from.fogFar, to.fogFar, a),
+    groundBase: lerpThemeColor(from.groundBase, to.groundBase, a),
+    groundAlt: lerpThemeColor(from.groundAlt, to.groundAlt, a),
+    groundLine: lerpThemeColor(from.groundLine, to.groundLine, a),
+    groundMajor: lerpThemeColor(from.groundMajor, to.groundMajor, a),
+    arenaGlow: lerpThemeColor(from.arenaGlow, to.arenaGlow, a),
+    roadBase: lerpThemeColor(from.roadBase, to.roadBase, a),
+    roadAccent: lerpThemeColor(from.roadAccent, to.roadAccent, a),
+    wallColor: lerpThemeColor(from.wallColor, to.wallColor, a),
+    railAccent: lerpThemeColor(from.railAccent, to.railAccent, a),
+    underbelly: lerpThemeColor(from.underbelly, to.underbelly, a),
+    pillarColor: lerpThemeColor(from.pillarColor, to.pillarColor, a),
+    enclosureShell: lerpThemeColor(from.enclosureShell, to.enclosureShell, a),
+    enclosureShellOpacity: THREE.MathUtils.lerp(from.enclosureShellOpacity, to.enclosureShellOpacity, a),
+    enclosureRib: lerpThemeColor(from.enclosureRib, to.enclosureRib, a),
+    ringColor: lerpThemeColor(from.ringColor, to.ringColor, a),
+    boostBg: lerpThemeColor(from.boostBg, to.boostBg, a),
+    boostChevron: lerpThemeColor(from.boostChevron, to.boostChevron, a),
+    boostRail: lerpThemeColor(from.boostRail, to.boostRail, a),
+  };
 }

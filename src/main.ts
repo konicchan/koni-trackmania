@@ -2,7 +2,16 @@ import './style.css';
 import * as THREE from 'three';
 import { InputManager } from './input/InputManager';
 import { StadiumTrack } from './track/StadiumTrack';
-import { DEFAULT_TRACK_ID, isValidTrackId, TrackId } from './track/TrackRegistry';
+import { EndlessTrackManager } from './track/EndlessTrackManager';
+import {
+  computeBiomeBlend,
+  DEFAULT_TRACK_ID,
+  ENDLESS_TRACK_ID,
+  getTrackPreset,
+  isEndlessTrackId,
+  isValidTrackId,
+  TrackId,
+} from './track/TrackRegistry';
 import { buildTrackVisuals } from './track/TrackMeshBuilder';
 import { TrackCollider } from './physics/TrackCollider';
 import { FIXED_DT, VehicleLockMode, VehiclePhysics, VehiclePhysicsSnapshot } from './physics/VehiclePhysics';
@@ -24,6 +33,7 @@ import {
   applySaveBackup,
   buildBackupFilename,
   buildSaveBackup,
+  ENDLESS_BEST_DISTANCE_KEY,
   ExportBackupOptions,
   getPbSplitsStorageKey,
   getPbTimeStorageKey,
@@ -58,12 +68,22 @@ interface PracticeSnapshot {
   wasBoosting: boolean;
 }
 
+const ENDLESS_INITIAL_TIME_MS = 20000;
+const ENDLESS_CP_BONUS_MS = 11000;
+const ENDLESS_MAX_TIME_MS = 45000;
+
+function generateRandomSeed(): number {
+  return ((Math.random() * 0xffffffff) >>> 0) || 1;
+}
+
 class GameApp {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private currentTrackId: TrackId;
   private track: StadiumTrack;
-  private trackVisuals: ReturnType<typeof buildTrackVisuals>;
+  private trackVisuals: ReturnType<typeof buildTrackVisuals> | null = null;
+  private endlessManager: EndlessTrackManager | null = null;
   private collider: TrackCollider;
   private readonly physics: VehiclePhysics;
   private readonly environment: StadiumEnvironment;
@@ -114,6 +134,28 @@ class GameApp {
   // Spectator state (auto-activated on finish when teammates are still racing)
   private spectateTargetId: string | null = null;
 
+  // Endless Survival Mode state
+  private endlessSeed = 1;
+  private endlessStartOffsetS = 0;
+  private endlessRemainingMs = ENDLESS_INITIAL_TIME_MS;
+  private endlessMaxDistance = 0;
+  private endlessCpCount = 0;
+  private endlessLastCpSpeed = 0;
+  private endlessActiveChunkIdx = 0;
+  private endlessLastBiomeIdx = 0;
+  private endlessBestDistance: number | null = null;
+  private endlessLastFinishIsNewBest = false;
+  private endlessLastWarnSec = 5;
+  private endlessCurrentBiomeName = '经典白昼';
+  private endlessCurrentSpeedScale = 1.0;
+  private readonly endlessAccentA = new THREE.Color();
+  private readonly endlessAccentB = new THREE.Color();
+  private readonly cpRelVec = new THREE.Vector3();
+
+  private get isEndlessMode(): boolean {
+    return isEndlessTrackId(this.currentTrackId);
+  }
+
   // Custom Cup / Rounds Points Mode local lap state
   private cupState: CupState = {
     active: false,
@@ -144,7 +186,12 @@ class GameApp {
 
   constructor() {
     const initialTrackId = this.resolveInitialTrackId();
-    this.loadTrackPbFromStorage(initialTrackId);
+    this.currentTrackId = initialTrackId;
+    const bootEndless = isEndlessTrackId(initialTrackId);
+    this.loadEndlessBestFromStorage();
+    if (!bootEndless) {
+      this.loadTrackPbFromStorage(initialTrackId);
+    }
     try {
       const savedGhostPref = localStorage.getItem(PB_GHOST_ENABLED_KEY);
       if (savedGhostPref === '0') this.pbGhostEnabled = false;
@@ -170,10 +217,9 @@ class GameApp {
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.25, 3400);
 
-    // Track & Physics
-    this.track = new StadiumTrack(initialTrackId);
-    this.trackVisuals = buildTrackVisuals(this.track);
-    this.scene.add(this.trackVisuals.group);
+    // Track & Physics (boot either standard StadiumTrack or Endless Survival mode)
+    const standardTrackId = bootEndless ? DEFAULT_TRACK_ID : initialTrackId;
+    this.track = new StadiumTrack(standardTrackId);
 
     this.minimap = new MinimapRenderer(
       document.getElementById('minimap-wrap')!,
@@ -182,15 +228,27 @@ class GameApp {
     );
     this.minimap.setVisible(this.minimapEnabled);
 
-    this.collider = new TrackCollider(this.track);
+    if (bootEndless) {
+      this.trackVisuals = null;
+      this.collider = new TrackCollider();
+      const initialBlend = computeBiomeBlend(0);
+      this.environment = new StadiumEnvironment(this.scene, initialBlend.fromTheme);
+      this.environment.setEndlessMode(true);
+      this.environment.applyBlendedTheme(initialBlend.fromTheme, initialBlend.toTheme, initialBlend.alpha);
+      this.minimap.setEndlessMode(true);
+    } else {
+      this.trackVisuals = buildTrackVisuals(this.track);
+      this.scene.add(this.trackVisuals.group);
+      this.collider = new TrackCollider(this.track);
+      this.environment = new StadiumEnvironment(this.scene, this.track.theme);
+    }
     this.physics = new VehiclePhysics();
 
-    // Environment, Local Car (defaults to 1P Fluorescent Yellow), PB Ghost, Camera & FX
-    this.environment = new StadiumEnvironment(this.scene, this.track.theme);
+    // Local Car (defaults to 1P Fluorescent Yellow), PB Ghost, Camera & FX
     this.carMesh = new CarMesh({ color: SLOT_COLORS[0], isGhost: false });
     this.scene.add(this.carMesh.group);
 
-    this.pbGhost = new PbGhostPlayer(this.scene, this.nameplateRoot, initialTrackId);
+    this.pbGhost = new PbGhostPlayer(this.scene, this.nameplateRoot, standardTrackId);
     this.sharedGhost = new SharedGhostPlayer(this.scene, this.nameplateRoot);
 
     this.camController = new CameraController();
@@ -222,10 +280,17 @@ class GameApp {
         const ghost = this.ghosts.get(state.id);
         if (ghost) ghost.pushState(state);
       },
-      onCountdownTrigger: (delayMs) => {
+      onCountdownTrigger: (delayMs, endlessSeed) => {
+        if (this.isEndlessMode && endlessSeed !== undefined) {
+          this.rebuildEndlessTrack(endlessSeed);
+          this.resetForNewRace();
+          this.physics.freezeAtRest();
+          this.controlsLocked = true;
+        }
         window.setTimeout(() => this.startCountdown(), delayMs);
       },
       onFinishUpdate: (players) => {
+        if (this.isEndlessMode) return;
         if (this.finished && !this.isCupActive()) {
           this.hud.updateLeaderboard(players);
           this.refreshSpectateTarget();
@@ -233,8 +298,14 @@ class GameApp {
           this.refreshSpectateTarget();
         }
       },
-      onTrackChange: (trackId) => {
-        this.switchTrack(trackId, { broadcast: false });
+      onTrackChange: (trackId, endlessSeed) => {
+        this.switchTrack(trackId, { broadcast: false, endlessSeed });
+      },
+      onEndlessUpdate: (players) => {
+        if (this.isEndlessMode && this.finished) {
+          this.hud.updateEndlessLeaderboard(players);
+          this.refreshSpectateTarget();
+        }
       },
       onCupStateChange: (state) => {
         this.cupState = state;
@@ -249,7 +320,7 @@ class GameApp {
       },
       onCupRoundStart: (_round, _config, delayMs, trackId) => {
         if (this.replayController.active) this.exitReplayMode();
-        if (trackId && trackId !== this.track.id) {
+        if (trackId && trackId !== this.currentTrackId) {
           this.switchTrack(trackId, { broadcast: false, silent: true });
         }
         this.cupCurrentLap = 1;
@@ -354,6 +425,15 @@ class GameApp {
       onTuningChange: (tuning) => this.physics.setTuning(tuning),
       onShowLeaderboard: () => {
         if (this.finished) {
+          if (this.isEndlessMode) {
+            this.hud.showEndlessFinishModal(
+              this.endlessMaxDistance,
+              this.endlessCpCount,
+              this.endlessLastFinishIsNewBest,
+              this.network.getPlayers()
+            );
+            return;
+          }
           if (this.isCupActive()) {
             this.hud.showCupModal(this.cupState, this.network.getLocalId(), this.cupState.phase === 'podium');
             return;
@@ -386,7 +466,6 @@ class GameApp {
       onExportBackup: (options) => this.exportBackupFile(options),
       onImportBackup: (backup, options) => this.importBackupData(backup, options),
     });
-    this.hud.setPersonalBest(this.pbTimeMs);
     this.hud.setPbGhostEnabled(this.pbGhostEnabled);
     this.hud.setInputOverlayEnabled(this.inputOverlayEnabled);
     this.hud.setCanShareGhost(this.pbGhost.hasRecording());
@@ -394,6 +473,14 @@ class GameApp {
     this.hud.setCameraLabel(this.camController.mode);
     this.hud.setSelectedTrack(initialTrackId);
     this.network.setTrackId(initialTrackId);
+
+    if (bootEndless) {
+      this.rebuildEndlessTrack(this.network.getEndlessSeed());
+      this.hud.setEndlessMode(true);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+    } else {
+      this.hud.setPersonalBest(this.pbTimeMs);
+    }
 
     // Apply persisted driver name & car color once both HUD and NetworkManager are constructed
     this.network.setLocalName(this.hud.getLocalPlayerName());
@@ -426,9 +513,11 @@ class GameApp {
     window.addEventListener('keydown', this.handleGlobalKeyDown);
 
     // Spawn at Start Gantry (or optional test spawn via ?spawn=jump|bank|finish_approach)
-    this.restartLap();
-    this.applyOptionalSpawnParam();
-    void this.loadSharedGhostFromHash();
+    this.resetForNewRace();
+    if (!bootEndless) {
+      this.applyOptionalSpawnParam();
+      void this.loadSharedGhostFromHash();
+    }
 
     // Auto-join room when opened via invite link (?room=XXXX)
     const rawRoom = new URLSearchParams(window.location.search).get('room');
@@ -467,9 +556,18 @@ class GameApp {
           practiceMarkerVisible: this.practiceMarker.isVisible(),
           spectateTargetId: this.spectateTargetId,
           tuning: this.physics.getTuning(),
-          trackId: this.track.id,
-          trackName: this.track.name,
-          trackLength: Math.round(this.track.totalLength),
+          trackId: this.currentTrackId,
+          trackName: this.isEndlessMode ? getTrackPreset(ENDLESS_TRACK_ID).name : this.track.name,
+          trackLength: this.isEndlessMode ? 0 : Math.round(this.track.totalLength),
+          isEndless: this.isEndlessMode,
+          endlessSeed: this.endlessSeed,
+          endlessRemainingMs: Math.round(this.endlessRemainingMs),
+          endlessDistance: Math.round(this.endlessMaxDistance * 10) / 10,
+          endlessCpCount: this.endlessCpCount,
+          endlessActiveChunks: this.endlessManager ? this.endlessManager.getActiveChunkIds() : [],
+          endlessBiome: this.endlessCurrentBiomeName,
+          endlessSpeedScale: Math.round(this.endlessCurrentSpeedScale * 1000) / 1000,
+          endlessBestDistance: this.endlessBestDistance,
           cupActive: this.isCupActive(),
           cupPhase: this.cupState.phase,
           cupRound: this.cupState.currentRound,
@@ -556,11 +654,13 @@ class GameApp {
 
     const res = applySaveBackup(backup, options);
 
-    // Hot-reload current track PB & Ghost immediately
-    this.loadTrackPbFromStorage(this.track.id);
-    this.pbGhost.setTrack(this.track.id);
-    this.hud.setPersonalBest(this.pbTimeMs);
-    this.hud.setCanShareGhost(this.pbGhost.hasRecording());
+    // Hot-reload current track PB & Ghost immediately (standard tracks only; never overwrite Endless BEST)
+    if (!this.isEndlessMode) {
+      this.loadTrackPbFromStorage(this.track.id);
+      this.pbGhost.setTrack(this.track.id);
+      this.hud.setPersonalBest(this.pbTimeMs);
+      this.hud.setCanShareGhost(this.pbGhost.hasRecording());
+    }
 
     // Hot-reload profile (livery, tuning, driver name, HUD toggles)
     if (res.appliedProfile && backup.profile) {
@@ -617,6 +717,7 @@ class GameApp {
   private loadTrackPbFromStorage(trackId: TrackId): void {
     this.pbTimeMs = null;
     this.pbSplits = [];
+    if (isEndlessTrackId(trackId)) return;
     try {
       const savedPb = localStorage.getItem(this.getPbTimeKey(trackId));
       if (savedPb) {
@@ -633,6 +734,53 @@ class GameApp {
     }
   }
 
+  private loadEndlessBestFromStorage(): void {
+    this.endlessBestDistance = null;
+    try {
+      const raw = localStorage.getItem(ENDLESS_BEST_DISTANCE_KEY);
+      if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          this.endlessBestDistance = parsed;
+        }
+      }
+    } catch {
+      // ignore invalid storage
+    }
+  }
+
+  private saveEndlessBestToStorage(distanceMeters: number): void {
+    try {
+      localStorage.setItem(ENDLESS_BEST_DISTANCE_KEY, String(Math.floor(distanceMeters)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  private disposeEndlessManager(): void {
+    if (this.endlessManager) {
+      this.scene.remove(this.endlessManager.group);
+      this.endlessManager.dispose();
+      this.endlessManager = null;
+    }
+  }
+
+  private rebuildEndlessTrack(seed: number): void {
+    this.disposeEndlessManager();
+    this.endlessSeed = (seed >>> 0) || 1;
+    this.collider = new TrackCollider();
+    this.endlessManager = new EndlessTrackManager(this.collider, this.endlessSeed);
+    this.scene.add(this.endlessManager.group);
+    this.endlessStartOffsetS = this.endlessManager.getCheckpoint(0)?.sTotal ?? 0;
+    this.endlessActiveChunkIdx = 0;
+    this.endlessLastBiomeIdx = 0;
+    const blend = computeBiomeBlend(0);
+    this.endlessCurrentBiomeName = blend.biomeName;
+    this.endlessCurrentSpeedScale = 1.0;
+    this.environment.applyBlendedTheme(blend.fromTheme, blend.toTheme, blend.alpha);
+    this.minimap.setEndlessData(this.endlessManager.getMinimapSnapshot(0), blend.fromTheme.arenaGlow, 0);
+  }
+
   private handleGlobalKeyDown = (e: KeyboardEvent): void => {
     if (e.code === 'Escape' && this.replayController.active) {
       e.preventDefault();
@@ -641,6 +789,7 @@ class GameApp {
   };
 
   public enterReplayMode(): void {
+    if (this.isEndlessMode) return;
     const raw = this.pbGhost.getRawRecording();
     if (!raw) {
       this.hud.showPracticeToast('请先完成一圈正式成绩以生成 PB 回放', 'warn');
@@ -654,6 +803,7 @@ class GameApp {
   }
 
   public toggleCompareMode(): void {
+    if (this.isEndlessMode) return;
     if (this.replayController.active && this.replayController.compareMode) {
       this.exitReplayMode();
       return;
@@ -707,29 +857,46 @@ class GameApp {
     this.camController.snap();
   }
 
-  public switchTrack(trackId: TrackId, options?: { broadcast?: boolean; silent?: boolean }): void {
+  public switchTrack(
+    trackId: TrackId,
+    options?: { broadcast?: boolean; silent?: boolean; endlessSeed?: number }
+  ): void {
     if (!isValidTrackId(trackId)) return;
     if (this.replayController.active) this.exitReplayMode();
     const shouldBroadcast = options?.broadcast !== false;
 
-    if (trackId === this.track.id) {
-      this.hud.setSelectedTrack(trackId);
-      if (shouldBroadcast) {
+    if (trackId === this.currentTrackId) {
+      if (isEndlessTrackId(trackId)) {
+        if (shouldBroadcast) {
+          this.network.setTrackId(trackId);
+          this.rebuildEndlessTrack(this.network.getEndlessSeed());
+          this.resetForNewRace();
+        } else if (options?.endlessSeed !== undefined && options.endlessSeed !== this.endlessSeed) {
+          this.rebuildEndlessTrack(options.endlessSeed);
+          this.resetForNewRace();
+        }
+      } else if (shouldBroadcast) {
         this.network.setTrackId(trackId);
       }
+      this.hud.setSelectedTrack(trackId);
       return;
     }
 
-    // Dispose old track meshes/textures cleanly before building the new track
-    this.scene.remove(this.trackVisuals.group);
-    this.trackVisuals.dispose();
+    const switchingToEndless = isEndlessTrackId(trackId);
+    const wasEndless = this.isEndlessMode;
 
-    this.track = new StadiumTrack(trackId);
-    this.trackVisuals = buildTrackVisuals(this.track);
-    this.scene.add(this.trackVisuals.group);
-    this.minimap.setTrack(this.track);
-    this.collider = new TrackCollider(this.track);
-    this.environment.applyTheme(this.track.theme);
+    // Dispose old track / endless visuals cleanly
+    if (this.trackVisuals) {
+      this.scene.remove(this.trackVisuals.group);
+      this.trackVisuals.dispose();
+      this.trackVisuals = null;
+    }
+    this.disposeEndlessManager();
+
+    this.currentTrackId = trackId;
+    this.savedPracticeState = null;
+    this.practiceMarker.setVisible(false);
+    this.closeSharedGhost();
 
     if (!this.isInMultiplayerRoom()) {
       try {
@@ -739,9 +906,45 @@ class GameApp {
       }
     }
 
-    this.savedPracticeState = null;
-    this.practiceMarker.setVisible(false);
-    this.closeSharedGhost();
+    if (switchingToEndless) {
+      if (shouldBroadcast) {
+        this.network.setTrackId(trackId);
+      }
+      const seed =
+        options?.endlessSeed ??
+        (this.isInMultiplayerRoom() || shouldBroadcast ? this.network.getEndlessSeed() : generateRandomSeed());
+
+      this.pbGhost.carMesh.group.visible = false;
+      this.environment.setEndlessMode(true);
+      this.minimap.setEndlessMode(true);
+      this.rebuildEndlessTrack(seed);
+      this.loadEndlessBestFromStorage();
+      this.hud.setEndlessMode(true);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+      this.hud.setSelectedTrack(trackId);
+
+      this.resetForNewRace();
+
+      if (!options?.silent) {
+        this.hud.showPracticeToast(`模式 · ${getTrackPreset(ENDLESS_TRACK_ID).name}`, 'load');
+      }
+      return;
+    }
+
+    // Switching to a standard track (from Endless or from another standard track)
+    if (wasEndless) {
+      this.physics.setEndlessSpeedScale(1.0);
+      this.environment.setEndlessMode(false);
+      this.minimap.setEndlessMode(false);
+      this.hud.setEndlessMode(false);
+    }
+
+    this.track = new StadiumTrack(trackId);
+    this.trackVisuals = buildTrackVisuals(this.track);
+    this.scene.add(this.trackVisuals.group);
+    this.minimap.setTrack(this.track);
+    this.collider = new TrackCollider(this.track);
+    this.environment.applyTheme(this.track.theme);
 
     this.loadTrackPbFromStorage(trackId);
     this.pbGhost.setTrack(trackId);
@@ -808,6 +1011,7 @@ class GameApp {
   }
 
   public async shareLocalPbGhost(): Promise<void> {
+    if (this.isEndlessMode) return;
     const raw = this.pbGhost.getRawRecording();
     if (!raw) {
       this.hud.showPracticeToast('请先完成一圈正式成绩以生成 PB Ghost', 'warn');
@@ -846,6 +1050,7 @@ class GameApp {
   }
 
   private async loadSharedGhostFromHash(): Promise<void> {
+    if (this.isEndlessMode) return;
     const hash = window.location.hash || '';
     if (!hash.startsWith('#ghost=')) return;
     const token = hash.slice('#ghost='.length).trim();
@@ -902,6 +1107,12 @@ class GameApp {
 
   private getUnfinishedRemotePlayers(): RoomPlayerInfo[] {
     const localId = this.network.getLocalId();
+    if (this.isEndlessMode) {
+      return this.network
+        .getPlayers()
+        .filter((p) => p.id !== localId && !p.endlessEliminated && this.ghosts.has(p.id))
+        .sort((a, b) => (b.endlessDistance ?? b.progress ?? 0) - (a.endlessDistance ?? a.progress ?? 0));
+    }
     return this.network
       .getPlayers()
       .filter((p) => p.id !== localId && p.finishTimeMs === null && this.ghosts.has(p.id))
@@ -917,11 +1128,18 @@ class GameApp {
 
     const candidates = this.getUnfinishedRemotePlayers();
     if (candidates.length === 0) {
-      // Everyone finished (or solo) -> exit spectate & show final leaderboard modal (non-cup only)
+      // Everyone finished/eliminated (or solo) -> exit spectate & show final leaderboard modal
       if (this.spectateTargetId !== null) {
         this.spectateTargetId = null;
         this.hud.setSpectateHud(null);
-        if (!this.isCupActive()) {
+        if (this.isEndlessMode) {
+          this.hud.showEndlessFinishModal(
+            this.endlessMaxDistance,
+            this.endlessCpCount,
+            this.endlessLastFinishIsNewBest,
+            this.network.getPlayers()
+          );
+        } else if (!this.isCupActive()) {
           this.hud.showFinishModal(
             this.lapTimeMs,
             this.lastFinishIsNewPb,
@@ -1024,6 +1242,7 @@ class GameApp {
   }
 
   private syncCheckpointVisuals(passedUpToIndex: number): void {
+    if (!this.trackVisuals) return;
     this.trackVisuals.resetCheckpoints();
     for (let i = 1; i <= passedUpToIndex; i++) {
       this.trackVisuals.flashCheckpoint(i);
@@ -1039,6 +1258,10 @@ class GameApp {
   }
 
   public quickSaveState(): void {
+    if (this.isEndlessMode) {
+      this.hud.showPracticeToast('无尽生存模式已禁用练习存读档', 'warn');
+      return;
+    }
     if (this.isInMultiplayerRoom() || this.isCupActive()) {
       this.hud.showPracticeToast(
         this.isCupActive() ? '联机积分赛期间已禁用练习存读档' : '联机房间内已禁用练习存读档',
@@ -1068,6 +1291,10 @@ class GameApp {
   }
 
   public quickLoadState(): void {
+    if (this.isEndlessMode) {
+      this.hud.showPracticeToast('无尽生存模式已禁用练习存读档', 'warn');
+      return;
+    }
     if (this.isInMultiplayerRoom() || this.isCupActive()) {
       this.hud.showPracticeToast(
         this.isCupActive() ? '联机积分赛期间已禁用练习存读档' : '联机房间内已禁用练习存读档',
@@ -1114,6 +1341,10 @@ class GameApp {
   }
 
   public teleportToCheckpoint(cpNumber: number): void {
+    if (this.isEndlessMode) {
+      this.hud.showPracticeToast('无尽生存模式已禁用检查点传送', 'warn');
+      return;
+    }
     if (this.isInMultiplayerRoom() || this.isCupActive()) {
       this.hud.showPracticeToast(
         this.isCupActive() ? '联机积分赛期间已禁用检查点传送' : '联机房间内已禁用检查点传送',
@@ -1161,6 +1392,27 @@ class GameApp {
   }
 
   public restartLap(): void {
+    if (this.isEndlessMode) {
+      if (this.isInMultiplayerRoom()) {
+        if (!this.finished) {
+          this.hud.showPracticeToast('联机无尽模式请按 R 回溯检查点，或等待房主同步发车', 'warn');
+          return;
+        }
+        if (this.network.getIsHost()) {
+          this.network.triggerSyncCountdown();
+        } else {
+          this.rebuildEndlessTrack(this.endlessSeed);
+          this.resetForNewRace();
+        }
+        return;
+      }
+      // Solo Endless: generate a fresh random seed and rebuild cleanly
+      this.network.setTrackId(ENDLESS_TRACK_ID);
+      this.rebuildEndlessTrack(this.network.getEndlessSeed());
+      this.resetForNewRace();
+      return;
+    }
+
     // During an active Cup round, Backspace resets vehicle to current lap start WITHOUT resetting round timer
     if (this.isCupActive()) {
       if (this.cupState.phase !== 'racing' || this.controlsLocked || this.finished || this.countdownRemaining > 0) {
@@ -1170,7 +1422,7 @@ class GameApp {
       this.physics.resetToTransform(start.pos, start.tangent, start.up);
       this.camController.snap();
       this.effects.breakSkids();
-      this.trackVisuals.resetCheckpoints();
+      this.trackVisuals?.resetCheckpoints();
       this.activeCpIndex = 0;
       this.lastHintSampleIdx = 0;
       this.currentSplits = [];
@@ -1182,11 +1434,20 @@ class GameApp {
   }
 
   private resetForNewRace(): void {
-    const start = this.track.startSpawn;
+    if (this.isEndlessMode && this.endlessManager) {
+      this.endlessManager.syncAroundChunk(0);
+    }
+    const start =
+      this.isEndlessMode && this.endlessManager
+        ? this.endlessManager.startSpawn
+        : this.track.startSpawn;
     this.physics.resetToTransform(start.pos, start.tangent, start.up);
+    this.physics.setEndlessSpeedScale(1.0);
     this.camController.snap();
     this.effects.clearSkids();
-    this.trackVisuals.resetCheckpoints();
+    if (!this.isEndlessMode && this.trackVisuals) {
+      this.trackVisuals.resetCheckpoints();
+    }
     this.practiceMarker.setVisible(false);
     this.hud.hideFinishModal();
     this.hud.setSpectateHud(null);
@@ -1208,16 +1469,162 @@ class GameApp {
     this.controlsLocked = false;
     this.countdownRemaining = 0;
     this.accumulator = 0;
+
+    // Reset Endless Survival run state
+    this.endlessStartOffsetS =
+      this.isEndlessMode && this.endlessManager ? (this.endlessManager.getCheckpoint(0)?.sTotal ?? 0) : 0;
+    this.endlessRemainingMs = ENDLESS_INITIAL_TIME_MS;
+    this.endlessMaxDistance = 0;
+    this.endlessCpCount = 0;
+    this.endlessLastCpSpeed = 0;
+    this.endlessActiveChunkIdx = 0;
+    this.endlessLastBiomeIdx = 0;
+    this.endlessLastFinishIsNewBest = false;
+    this.endlessLastWarnSec = 5;
+    this.endlessCurrentSpeedScale = 1.0;
+    if (this.isEndlessMode && this.endlessManager) {
+      const blend = computeBiomeBlend(0);
+      this.endlessCurrentBiomeName = blend.biomeName;
+      this.environment.applyBlendedTheme(blend.fromTheme, blend.toTheme, blend.alpha);
+      this.minimap.setEndlessData(this.endlessManager.getMinimapSnapshot(0), blend.fromTheme.arenaGlow, 0);
+    }
+
     this.hud.setCountdown(null);
     this.network.resetLocalProgress();
   }
 
   public resetToCheckpoint(): void {
     if (this.controlsLocked || this.finished) return;
+    if (this.isEndlessMode && this.endlessManager) {
+      const cp = this.endlessManager.getCheckpoint(this.endlessCpCount);
+      if (cp) {
+        this.endlessManager.syncAroundDistance(cp.sTotal);
+        this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
+        if (this.endlessCpCount > 0 && this.endlessLastCpSpeed > 1) {
+          this.physics.velocity.copy(cp.tangent).multiplyScalar(this.endlessLastCpSpeed);
+        }
+        const prog = this.endlessManager.getProgressAtPosition(cp.pos);
+        this.endlessActiveChunkIdx = prog.chunkIdx;
+        this.effects.breakSkids();
+        this.camController.snap();
+      }
+      return;
+    }
     const cp = this.track.checkpoints[this.activeCpIndex] ?? this.track.startSpawn;
     this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
     this.effects.breakSkids();
     this.camController.snap();
+  }
+
+  private updateEndlessProgress(dtMs: number): void {
+    const manager = this.endlessManager;
+    if (!manager) return;
+
+    if (this.timerRunning && !this.finished) {
+      this.lapTimeMs += dtMs;
+      this.endlessRemainingMs = Math.max(0, this.endlessRemainingMs - dtMs);
+
+      const ceilSec = Math.ceil(this.endlessRemainingMs / 1000);
+      if (ceilSec >= 1 && ceilSec <= 4 && ceilSec < this.endlessLastWarnSec) {
+        this.endlessLastWarnSec = ceilSec;
+        this.sound.playLowTimeTick();
+      } else if (this.endlessRemainingMs >= 5000) {
+        this.endlessLastWarnSec = 5;
+      }
+
+      if (this.endlessRemainingMs <= 0) {
+        this.handleEndlessTimeUp();
+        return;
+      }
+    }
+
+    const lastCp = manager.getCheckpoint(this.endlessCpCount);
+    const fallThreshold = lastCp ? Math.min(-25, lastCp.pos.y - 45) : -25;
+    if (!this.finished && this.physics.position.y < fallThreshold) {
+      this.resetToCheckpoint();
+      return;
+    }
+
+    const prog = manager.getProgressAtPosition(this.physics.position, this.endlessActiveChunkIdx);
+    this.endlessActiveChunkIdx = prog.chunkIdx;
+    if (this.timerRunning && !this.finished) {
+      const traveledMeters = Math.max(0, prog.sTotal - this.endlessStartOffsetS);
+      this.endlessMaxDistance = Math.max(this.endlessMaxDistance, traveledMeters);
+      this.currentProgress = this.endlessMaxDistance;
+    }
+
+    const diff = manager.getDifficulty(this.endlessMaxDistance);
+    this.endlessCurrentSpeedScale = diff.speedScale;
+    this.physics.setEndlessSpeedScale(diff.speedScale);
+
+    if (!this.finished) {
+      const nextCpIdx = this.endlessCpCount + 1;
+      const nextCp = manager.getCheckpoint(nextCpIdx);
+      if (nextCp) {
+        this.cpRelVec.subVectors(this.physics.position, nextCp.pos);
+        const along = this.cpRelVec.dot(nextCp.tangent);
+        const lateral = Math.abs(this.cpRelVec.dot(nextCp.right));
+        const vertical = Math.abs(this.cpRelVec.dot(nextCp.up));
+
+        if (Math.abs(along) < 7.0 && lateral < nextCp.halfWidth + 5.0 && vertical < 11.0) {
+          this.endlessCpCount = nextCpIdx;
+          this.activeCpIndex = nextCpIdx;
+          const fwdSpeed = this.physics.velocity.dot(nextCp.tangent);
+          this.endlessLastCpSpeed = THREE.MathUtils.clamp(fwdSpeed, 0, 95);
+          this.endlessRemainingMs = Math.min(ENDLESS_MAX_TIME_MS, this.endlessRemainingMs + ENDLESS_CP_BONUS_MS);
+          if (this.endlessRemainingMs >= 5000) {
+            this.endlessLastWarnSec = 5;
+          } else {
+            this.endlessLastWarnSec = Math.ceil(this.endlessRemainingMs / 1000);
+          }
+          manager.flashCheckpoint(nextCpIdx);
+          this.hud.showEndlessTimeBonus(ENDLESS_CP_BONUS_MS / 1000, this.endlessCpCount);
+          this.sound.playCheckpoint(true);
+        }
+      }
+    }
+  }
+
+  private handleEndlessTimeUp(): void {
+    this.finished = true;
+    this.timerRunning = false;
+    this.controlsLocked = true;
+    this.endlessRemainingMs = 0;
+    this.sound.playFinish();
+
+    let isNewBest = false;
+    const distFloor = Math.floor(Math.max(0, this.endlessMaxDistance));
+    if (
+      !this.isInMultiplayerRoom() &&
+      distFloor > 0 &&
+      (this.endlessBestDistance === null || distFloor > Math.floor(this.endlessBestDistance))
+    ) {
+      this.endlessBestDistance = distFloor;
+      this.saveEndlessBestToStorage(distFloor);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+      isNewBest = true;
+    }
+    this.endlessLastFinishIsNewBest = isNewBest;
+
+    this.network.reportEndlessEliminated(this.endlessMaxDistance, this.endlessCpCount);
+
+    const alivePeers = this.getUnfinishedRemotePlayers();
+    if (this.isInMultiplayerRoom() && alivePeers.length > 0) {
+      this.spectateTargetId = alivePeers[0].id;
+      this.hud.showPracticeToast(
+        `TIME UP! ${distFloor.toLocaleString('en-US')} m — 自动观战存活队友 (Tab 切换)`,
+        'warn'
+      );
+    } else {
+      this.spectateTargetId = null;
+      this.hud.setSpectateHud(null);
+      this.hud.showEndlessFinishModal(
+        this.endlessMaxDistance,
+        this.endlessCpCount,
+        isNewBest,
+        this.network.getPlayers()
+      );
+    }
   }
 
   private updateRaceProgress(dtMs: number): void {
@@ -1259,7 +1666,7 @@ class GameApp {
             this.handleFinish();
           }
         } else {
-          this.trackVisuals.flashCheckpoint(cp.index);
+          this.trackVisuals?.flashCheckpoint(cp.index);
           const splitTime = this.lapTimeMs;
           this.currentSplits[cp.index - 1] = splitTime;
           const pbSplit = this.pbSplits[cp.index - 1];
@@ -1286,7 +1693,7 @@ class GameApp {
     this.lastHintSampleIdx = 0;
     this.currentSplits = [];
     this.wasBoosting = false;
-    this.trackVisuals.resetCheckpoints();
+    this.trackVisuals?.resetCheckpoints();
     this.effects.breakSkids();
     this.camController.snap();
 
@@ -1359,12 +1766,16 @@ class GameApp {
 
   private computeRankForPlayer(playerId: string): { rank: number; total: number } {
     const players = this.network.getPlayers();
-    const sorted = [...players].sort((a, b) => {
-      if (a.finishTimeMs !== null && b.finishTimeMs !== null) return a.finishTimeMs - b.finishTimeMs;
-      if (a.finishTimeMs !== null) return -1;
-      if (b.finishTimeMs !== null) return 1;
-      return b.progress - a.progress;
-    });
+    const sorted = this.isEndlessMode
+      ? [...players].sort(
+          (a, b) => (b.endlessDistance ?? b.progress ?? 0) - (a.endlessDistance ?? a.progress ?? 0)
+        )
+      : [...players].sort((a, b) => {
+          if (a.finishTimeMs !== null && b.finishTimeMs !== null) return a.finishTimeMs - b.finishTimeMs;
+          if (a.finishTimeMs !== null) return -1;
+          if (b.finishTimeMs !== null) return 1;
+          return b.progress - a.progress;
+        });
     const idx = sorted.findIndex((p) => p.id === playerId);
     return { rank: idx >= 0 ? idx + 1 : 1, total: sorted.length };
   }
@@ -1408,7 +1819,7 @@ class GameApp {
         this.pbGhost.update(frameDt, this.replayController.timeMs, this.camera, false);
 
         this.sharedGhost.update(frameDt, this.replayController.timeMs, this.camera, isCompare, isCompare);
-        this.trackVisuals.update(frameDt);
+        this.trackVisuals?.update(frameDt);
         this.hud.updateReplayBar(this.replayController.timeMs, this.replayController.durationMs, this.replayController.playing);
 
         const sharedInfo = isCompare ? this.sharedGhost.getInfo() : null;
@@ -1469,11 +1880,15 @@ class GameApp {
           this.timerRunning = true;
         }
       }
-      if (this.timerRunning && !this.finished && !this.isPracticeRun) {
+      if (this.timerRunning && !this.finished && !this.isPracticeRun && !this.isEndlessMode) {
         this.pbRecorder.tick120Hz(this.physics.position, this.physics.quaternion, packInputMask(inputState));
       }
       this.physics.step(FIXED_DT, inputState, this.collider, lockMode);
-      this.updateRaceProgress(FIXED_DT * 1000);
+      if (this.isEndlessMode) {
+        this.updateEndlessProgress(FIXED_DT * 1000);
+      } else {
+        this.updateRaceProgress(FIXED_DT * 1000);
+      }
       this.accumulator -= FIXED_DT;
     }
 
@@ -1508,16 +1923,25 @@ class GameApp {
         localSpeedMs,
         this.lapTimeMs,
         this.track.totalLength,
-        id === this.spectateTargetId
+        id === this.spectateTargetId,
+        this.isEndlessMode
       );
     });
 
-    // Camera: Spectator Mode (chase unfinished teammate) OR Local Car
+    // Camera: Spectator Mode (chase unfinished/alive teammate) OR Local Car
     const spectateGhost = this.spectateTargetId ? this.ghosts.get(this.spectateTargetId) : null;
+    let focalPos = this.interpPos;
+    let focalQuat = this.interpQuat;
+    let focalColor = this.localColor;
+    let focalDist = this.endlessMaxDistance;
+
     if (this.finished && spectateGhost) {
       const st = spectateGhost.getSpectateState();
       const targetPos = st.hasData ? st.pos : this.interpPos;
       const targetQuat = st.hasData ? st.quat : this.interpQuat;
+      focalPos = targetPos;
+      focalQuat = targetQuat;
+
       this.camController.update(
         frameDt,
         this.camera,
@@ -1528,10 +1952,10 @@ class GameApp {
         st.isBoosting,
         true // force smooth chase camera while spectating
       );
-      this.environment.update(targetPos);
 
       const info = this.network.getPlayers().find((p) => p.id === this.spectateTargetId);
       if (info) {
+        focalColor = info.color;
         const { rank, total } = this.computeRankForPlayer(info.id);
         this.hud.setSpectateHud({
           name: `${info.slot + 1}P ${info.name}`,
@@ -1540,6 +1964,12 @@ class GameApp {
           total,
           speedKmh: st.speedKmh,
         });
+      }
+
+      if (this.isEndlessMode && this.endlessManager) {
+        const spectateDist = Math.max(0, spectateGhost.lastProgress, info?.endlessDistance ?? 0);
+        focalDist = spectateDist;
+        this.endlessManager.syncAroundDistance(spectateDist + this.endlessStartOffsetS);
       }
     } else {
       this.camController.update(
@@ -1552,36 +1982,69 @@ class GameApp {
         telemetry.isBoosting,
         false
       );
-      this.environment.update(this.interpPos);
+
+      if (this.isEndlessMode && this.endlessManager) {
+        this.endlessManager.syncAroundChunk(this.endlessActiveChunkIdx);
+      }
+    }
+
+    // Dynamic Environment, Biome Gradient & Track Visuals Update
+    if (this.isEndlessMode && this.endlessManager) {
+      const blend = computeBiomeBlend(focalDist);
+      this.endlessLastBiomeIdx = blend.alpha >= 0.5 ? blend.toIdx : blend.fromIdx;
+      this.endlessCurrentBiomeName = blend.biomeName;
+      this.environment.applyBlendedTheme(blend.fromTheme, blend.toTheme, blend.alpha);
+      this.environment.update(focalPos);
+      this.endlessManager.update(frameDt);
+
+      this.endlessAccentA.set(blend.fromTheme.arenaGlow);
+      this.endlessAccentB.set(blend.toTheme.arenaGlow);
+      this.endlessAccentA.lerp(this.endlessAccentB, blend.alpha);
+      const accentHex = `#${this.endlessAccentA.getHexString()}`;
+      const radarTrailS = focalDist > 0 ? focalDist + this.endlessStartOffsetS : 0;
+      this.minimap.setEndlessData(
+        this.endlessManager.getMinimapSnapshot(this.endlessCpCount),
+        accentHex,
+        radarTrailS
+      );
+    } else {
+      this.environment.update(focalPos);
+      this.trackVisuals?.update(frameDt);
     }
 
     // Refresh camera world matrix once before projecting 3D ghost nameplates to prevent 1-frame lag
     this.camera.updateMatrixWorld();
 
-    // Update PB Ghost & Shared Ghost playback strictly once per render frame, phase-locked to interpolated car & camera
-    this.pbGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished && this.pbGhostEnabled);
-    this.sharedGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished);
+    // Update PB Ghost & Shared Ghost playback strictly once per render frame (disabled in Endless mode)
+    if (this.isEndlessMode) {
+      this.pbGhost.update(frameDt, 0, this.camera, false);
+      this.sharedGhost.update(frameDt, 0, this.camera, false);
+    } else {
+      this.pbGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished && this.pbGhostEnabled);
+      this.sharedGhost.update(frameDt, renderLapTimeMs, this.camera, !this.finished);
 
-    // Update Left-Docked Input Overlay (Ghost comparison only — never shows live local YOU keys during driving)
-    const pbInputMask = this.pbGhost.getCurrentInputMask();
-    const sharedInfo = this.sharedGhost.getInfo();
-    const sharedInputMask = this.sharedGhost.getCurrentInputMask();
-    this.hud.updateInputOverlay({
-      enabled: this.inputOverlayEnabled && !this.finished,
-      pb: {
-        visible: this.pbGhostEnabled && this.pbGhost.hasInputRecording() && pbInputMask !== null,
-        mask: pbInputMask ?? 0,
-      },
-      shared: {
-        visible: Boolean(sharedInfo && sharedInfo.visible && this.sharedGhost.hasInputRecording() && sharedInputMask !== null),
-        name: sharedInfo?.name ?? '对手',
-        color: sharedInfo?.color ?? '#00F5D4',
-        mask: sharedInputMask ?? 0,
-      },
-    });
+      // Update Left-Docked Input Overlay (Ghost comparison only — never shows live local YOU keys during driving)
+      const pbInputMask = this.pbGhost.getCurrentInputMask();
+      const sharedInfo = this.sharedGhost.getInfo();
+      const sharedInputMask = this.sharedGhost.getCurrentInputMask();
+      this.hud.updateInputOverlay({
+        enabled: this.inputOverlayEnabled && !this.finished,
+        pb: {
+          visible: this.pbGhostEnabled && this.pbGhost.hasInputRecording() && pbInputMask !== null,
+          mask: pbInputMask ?? 0,
+        },
+        shared: {
+          visible: Boolean(
+            sharedInfo && sharedInfo.visible && this.sharedGhost.hasInputRecording() && sharedInputMask !== null
+          ),
+          name: sharedInfo?.name ?? '对手',
+          color: sharedInfo?.color ?? '#00F5D4',
+          mask: sharedInputMask ?? 0,
+        },
+      });
+    }
 
-    // Update Track, Practice Save Marker, FX & Audio
-    this.trackVisuals.update(frameDt);
+    // Update Practice Save Marker, FX & Audio
     this.practiceMarker.update(frameDt);
     this.effects.update(
       frameDt,
@@ -1637,8 +2100,18 @@ class GameApp {
     }
 
     // Update HUD & non-visual QA data attributes
-    const totalCheckpoints = this.track.checkpoints.length - 2;
-    this.hud.updateVehicle(telemetry, this.lapTimeMs, Math.min(this.activeCpIndex, totalCheckpoints), totalCheckpoints);
+    if (this.isEndlessMode) {
+      this.hud.updateEndlessHud(
+        telemetry,
+        this.endlessRemainingMs,
+        this.endlessMaxDistance,
+        this.endlessCpCount,
+        this.endlessCurrentBiomeName
+      );
+    } else {
+      const totalCheckpoints = this.track.checkpoints.length - 2;
+      this.hud.updateVehicle(telemetry, this.lapTimeMs, Math.min(this.activeCpIndex, totalCheckpoints), totalCheckpoints);
+    }
 
     const hudRoot = document.getElementById('hud');
     if (hudRoot) {
@@ -1661,14 +2134,24 @@ class GameApp {
       hudRoot.dataset.cupPhase = this.cupState.phase;
       hudRoot.dataset.cupRound = String(this.cupState.currentRound);
       hudRoot.dataset.cupLap = String(this.cupCurrentLap);
-      hudRoot.dataset.trackId = this.track.id;
+      hudRoot.dataset.trackId = this.currentTrackId;
+      hudRoot.dataset.endless = this.isEndlessMode ? '1' : '0';
     }
 
-    // Update Bottom-Left Scheme B Minimap (local car arrow + multiplayer rival dots only)
+    // Update Bottom-Left Scheme B Minimap (local car arrow + multiplayer rival dots only; follows focal car in Endless spectate)
+    const spectatingEndless = Boolean(this.isEndlessMode && this.finished && spectateGhost);
     this.minimapRivals.length = 0;
     const localId = this.network.getLocalId();
     for (const p of this.network.getPlayers()) {
-      if (p.id === localId) continue;
+      if (spectatingEndless) {
+        if (p.id === this.spectateTargetId) continue;
+        if (p.id === localId) {
+          this.minimapRivals.push({ x: this.interpPos.x, z: this.interpPos.z, color: this.localColor });
+          continue;
+        }
+      } else if (p.id === localId) {
+        continue;
+      }
       const ghost = this.ghosts.get(p.id);
       if (!ghost) continue;
       const st = ghost.getSpectateState();
@@ -1676,13 +2159,16 @@ class GameApp {
         this.minimapRivals.push({ x: st.pos.x, z: st.pos.z, color: p.color });
       }
     }
-    this.minimapFwd.set(0, 0, -1).applyQuaternion(this.interpQuat);
+    const radarPos = spectatingEndless ? focalPos : this.interpPos;
+    const radarQuat = spectatingEndless ? focalQuat : this.interpQuat;
+    const radarColor = spectatingEndless ? focalColor : this.localColor;
+    this.minimapFwd.set(0, 0, -1).applyQuaternion(radarQuat);
     const carHeading = Math.atan2(this.minimapFwd.x, -this.minimapFwd.z);
     this.minimap.render({
-      carX: this.interpPos.x,
-      carZ: this.interpPos.z,
+      carX: radarPos.x,
+      carZ: radarPos.z,
       carHeading,
-      carColor: this.localColor,
+      carColor: radarColor,
       activeSampleIdx: this.lastHintSampleIdx,
       rivals: this.minimapRivals,
     });

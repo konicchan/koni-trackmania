@@ -99,7 +99,8 @@ export class RemoteGhost {
     localSpeedMs: number,
     localTimeMs: number,
     trackTotalLength: number,
-    hideNameplate = false
+    hideNameplate = false,
+    isEndless = false
   ): void {
     if (this.buffer.length === 0) {
       this.nameplateEl.style.display = 'none';
@@ -195,14 +196,30 @@ export class RemoteGhost {
     this.nameplateEl.style.display = 'flex';
     this.nameplateEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
 
-    // Real-time time delta calculation based on track arc-length gap
-    const distDiff = (localProgress - this.lastProgress) * trackTotalLength;
-    const refSpeed = Math.max(22, (localSpeedMs + this.vel.length()) * 0.5);
-    const timeDelta = -distDiff / refSpeed; // negative = local player is ahead, positive = ghost is ahead
-    const clamped = THREE.MathUtils.clamp(timeDelta, -99.99, 99.99);
-    const sign = clamped >= 0 ? '+' : '';
-    this.deltaEl.textContent = `${sign}${clamped.toFixed(2)}s`;
-    this.deltaEl.className = `ghost-delta ${clamped <= 0 ? 'ahead' : 'behind'}`;
+    if (isEndless) {
+      // Endless mode: localProgress and lastProgress are distances in meters.
+      // Match standard semantics: green 'ahead' = local player is ahead, red 'behind' = rival is ahead.
+      const diffM = Math.round(this.lastProgress - localProgress);
+      if (diffM > 0) {
+        this.deltaEl.textContent = `+${diffM}m`;
+        this.deltaEl.className = 'ghost-delta behind';
+      } else if (diffM < 0) {
+        this.deltaEl.textContent = `-${Math.abs(diffM)}m`;
+        this.deltaEl.className = 'ghost-delta ahead';
+      } else {
+        this.deltaEl.textContent = '0m';
+        this.deltaEl.className = 'ghost-delta ahead';
+      }
+    } else {
+      // Real-time time delta calculation based on track arc-length gap
+      const distDiff = (localProgress - this.lastProgress) * trackTotalLength;
+      const refSpeed = Math.max(22, (localSpeedMs + this.vel.length()) * 0.5);
+      const timeDelta = -distDiff / refSpeed; // negative = local player is ahead, positive = ghost is ahead
+      const clamped = THREE.MathUtils.clamp(timeDelta, -99.99, 99.99);
+      const sign = clamped >= 0 ? '+' : '';
+      this.deltaEl.textContent = `${sign}${clamped.toFixed(2)}s`;
+      this.deltaEl.className = `ghost-delta ${clamped <= 0 ? 'ahead' : 'behind'}`;
+    }
   }
 
   public isDrifting(): boolean {

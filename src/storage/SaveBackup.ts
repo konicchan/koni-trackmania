@@ -1,9 +1,16 @@
-import { DEFAULT_TRACK_ID, isValidTrackId, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
+import {
+  DEFAULT_TRACK_ID,
+  isStandardTrackId,
+  isValidTrackId,
+  STANDARD_TRACK_PRESETS,
+  TrackId,
+} from '../track/TrackRegistry';
 import { DEFAULT_TUNING, PbGhostData, VehicleTuning } from '../types';
 
 export const PB_TIME_KEY = 'tm_stadium_pb_ms';
 export const PB_SPLITS_KEY = 'tm_stadium_pb_splits';
 export const PB_GHOST_STORAGE_KEY = 'tm_stadium_pb_ghost_v1';
+export const ENDLESS_BEST_DISTANCE_KEY = 'tm_stadium_endless_best_dist_v1';
 export const TRACK_STORAGE_KEY = 'tm_stadium_track_id_v1';
 export const PB_GHOST_ENABLED_KEY = 'tm_stadium_pb_ghost_enabled_v1';
 export const INPUT_OVERLAY_ENABLED_KEY = 'tm_stadium_input_overlay_v1';
@@ -197,7 +204,7 @@ export function inspectLocalSaveSummary(fallback?: {
   carColor?: string;
   tuning?: VehicleTuning;
 }): LocalSaveSummary {
-  const tracks: LocalTrackSummary[] = TRACK_PRESETS.map((preset) => {
+  const tracks: LocalTrackSummary[] = STANDARD_TRACK_PRESETS.map((preset) => {
     const pbTimeMs = readLocalPbTime(preset.id);
     const pbSplits = readLocalPbSplits(preset.id);
     const ghost = readLocalPbGhost(preset.id);
@@ -273,7 +280,7 @@ export function buildSaveBackup(options: ExportBackupOptions): SaveBackupV1 {
   const tracks: Partial<Record<TrackId, TrackBackupEntry>> = {};
   const selectedSet = new Set(options.trackIds);
 
-  for (const preset of TRACK_PRESETS) {
+  for (const preset of STANDARD_TRACK_PRESETS) {
     if (!selectedSet.has(preset.id)) continue;
     const entry: TrackBackupEntry = {};
 
@@ -351,7 +358,7 @@ export function parseAndValidateBackup(rawText: string): ParseBackupResult {
   const rawTracks = root.tracks as Record<string, unknown>;
 
   for (const [key, val] of Object.entries(rawTracks)) {
-    if (!isValidTrackId(key) || !val || typeof val !== 'object') continue;
+    if (!isStandardTrackId(key) || !val || typeof val !== 'object') continue;
     const rawEntry = val as Record<string, unknown>;
     const cleanEntry: TrackBackupEntry = {};
 
@@ -439,7 +446,7 @@ export function applySaveBackup(backup: SaveBackupV1, options: ImportBackupOptio
 
   const selectedSet = new Set(options.trackIds);
 
-  for (const preset of TRACK_PRESETS) {
+  for (const preset of STANDARD_TRACK_PRESETS) {
     if (!selectedSet.has(preset.id)) continue;
     const entry = backup.tracks[preset.id];
     if (!entry) continue;

@@ -9,7 +9,14 @@ import {
   sanitizeCupConfig,
   SLOT_COLORS,
 } from '../types';
-import { DEFAULT_TRACK_ID, getTrackPreset, isValidTrackId, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
+import {
+  DEFAULT_TRACK_ID,
+  ENDLESS_TRACK_ID,
+  getTrackPreset,
+  isValidTrackId,
+  STANDARD_TRACK_PRESETS,
+  TrackId,
+} from '../track/TrackRegistry';
 
 const ROOM_PREFIX = 'tm-stadium-room-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -64,8 +71,9 @@ const PEER_OPTIONS: PeerJSOption = {
 type CtrlMessage =
   | { type: 'hello'; name: string; slot?: number; color?: string }
   | { type: 'roster'; players: RoomPlayerInfo[]; hostId: string }
-  | { type: 'countdown'; startAtEpoch: number }
+  | { type: 'countdown'; startAtEpoch: number; endlessSeed?: number }
   | { type: 'finish'; id: string; finishTimeMs: number }
+  | { type: 'endless_eliminated'; id: string; distanceMeters: number; cpCount: number }
   | { type: 'cup_config'; config: CupConfig }
   | { type: 'cup_sync'; state: CupState }
   | { type: 'cup_start_round'; config: CupConfig; round: number; totals: Record<string, number>; startAtEpoch: number; trackId?: TrackId }
@@ -81,7 +89,7 @@ type CtrlMessage =
       nextTrackName?: string | null;
     }
   | { type: 'cup_reset'; config: CupConfig }
-  | { type: 'track_select'; trackId: TrackId }
+  | { type: 'track_select'; trackId: TrackId; endlessSeed?: number }
   | { type: 'hb'; t: number }
   | { type: 'room_full' };
 
@@ -89,9 +97,10 @@ export interface NetworkCallbacks {
   onStatusChange: (status: string, connected: boolean) => void;
   onRosterChange: (players: RoomPlayerInfo[], localId: string, isHost: boolean, roomCode: string | null) => void;
   onRemoteState: (state: NetPlayerState) => void;
-  onCountdownTrigger: (delayMs: number) => void;
+  onCountdownTrigger: (delayMs: number, endlessSeed?: number) => void;
   onFinishUpdate: (players: RoomPlayerInfo[]) => void;
-  onTrackChange: (trackId: TrackId) => void;
+  onTrackChange: (trackId: TrackId, endlessSeed?: number) => void;
+  onEndlessUpdate: (players: RoomPlayerInfo[]) => void;
   onCupStateChange: (state: CupState) => void;
   onCupRoundStart: (round: number, config: CupConfig, delayMs: number, trackId?: TrackId) => void;
   onCupRoundEnd: (state: CupState, isFinal: boolean) => void;
@@ -107,6 +116,7 @@ export class NetworkManager {
   private localName = 'Racer';
   private localCustomColor: string | null = null;
   private currentTrackId: TrackId = DEFAULT_TRACK_ID;
+  private currentEndlessSeed: number = ((Date.now() ^ 0x9e3779b9) >>> 0);
 
   // Full-Mesh direct connections per remote peer (max 3 other peers -> max 6 pairs across 4 players)
   private readonly ctrlConns = new Map<string, DataConnection>();
@@ -216,8 +226,19 @@ export class NetworkManager {
     return this.currentTrackId;
   }
 
+  public getEndlessSeed(): number {
+    return this.currentEndlessSeed;
+  }
+
   public setTrackId(trackId: TrackId): void {
     this.currentTrackId = trackId;
+    if (trackId === ENDLESS_TRACK_ID) {
+      this.currentEndlessSeed = ((Math.random() * 0xffffffff) >>> 0) || 1;
+    }
+    this.players.forEach((p) => {
+      p.endlessDistance = 0;
+      p.endlessEliminated = false;
+    });
     if (this.roomCode && this.isHost) {
       this.players.forEach((p) => {
         p.finishTimeMs = null;
@@ -225,7 +246,11 @@ export class NetworkManager {
         p.progress = 0;
       });
       this.emitRoster();
-      this.broadcastCtrl({ type: 'track_select', trackId });
+      this.broadcastCtrl(
+        trackId === ENDLESS_TRACK_ID
+          ? { type: 'track_select', trackId, endlessSeed: this.currentEndlessSeed }
+          : { type: 'track_select', trackId }
+      );
     }
   }
 
@@ -562,7 +587,11 @@ export class NetworkManager {
       if (this.isHost) {
         this.broadcastRoster();
         try {
-          conn.send({ type: 'track_select', trackId: this.currentTrackId } satisfies CtrlMessage);
+          conn.send(
+            (this.currentTrackId === ENDLESS_TRACK_ID
+              ? { type: 'track_select', trackId: this.currentTrackId, endlessSeed: this.currentEndlessSeed }
+              : { type: 'track_select', trackId: this.currentTrackId }) satisfies CtrlMessage
+          );
           conn.send({ type: 'cup_sync', state: this.getCupState() } satisfies CtrlMessage);
         } catch {
           // ignore
@@ -643,19 +672,40 @@ export class NetworkManager {
         }
         this.emitRoster();
         this.callbacks.onFinishUpdate(this.getPlayers());
+        if (this.currentTrackId === ENDLESS_TRACK_ID) {
+          this.callbacks.onEndlessUpdate(this.getPlayers());
+        }
         return;
       }
 
       if (msg.type === 'countdown') {
+        if (typeof msg.endlessSeed === 'number') {
+          this.currentEndlessSeed = msg.endlessSeed >>> 0;
+        }
         // Reset finish times locally for new synchronized race
         this.players.forEach((p) => {
           p.finishTimeMs = null;
           p.cpIndex = 0;
           p.progress = 0;
+          p.endlessDistance = 0;
+          p.endlessEliminated = false;
         });
         this.emitRoster();
         const delay = Math.max(0, msg.startAtEpoch - Date.now());
-        this.callbacks.onCountdownTrigger(delay);
+        this.callbacks.onCountdownTrigger(delay, msg.endlessSeed);
+        return;
+      }
+
+      if (msg.type === 'endless_eliminated') {
+        const p = this.players.get(msg.id);
+        if (p) {
+          p.endlessEliminated = true;
+          p.endlessDistance = msg.distanceMeters;
+          p.cpIndex = msg.cpCount;
+          p.progress = msg.distanceMeters;
+          this.emitRoster();
+          this.callbacks.onEndlessUpdate(this.getPlayers());
+        }
         return;
       }
 
@@ -756,13 +806,18 @@ export class NetworkManager {
       if (msg.type === 'track_select') {
         if (isValidTrackId(msg.trackId)) {
           this.currentTrackId = msg.trackId;
+          if (typeof msg.endlessSeed === 'number') {
+            this.currentEndlessSeed = msg.endlessSeed >>> 0;
+          }
           this.players.forEach((p) => {
             p.finishTimeMs = null;
             p.cpIndex = 0;
             p.progress = 0;
+            p.endlessDistance = 0;
+            p.endlessEliminated = false;
           });
           this.emitRoster();
-          this.callbacks.onTrackChange(msg.trackId);
+          this.callbacks.onTrackChange(msg.trackId, msg.endlessSeed);
         }
         return;
       }
@@ -813,6 +868,9 @@ export class NetworkManager {
       if (p) {
         p.cpIndex = parsed.cpIndex;
         p.progress = parsed.progress;
+        if (this.currentTrackId === ENDLESS_TRACK_ID && !p.endlessEliminated) {
+          p.endlessDistance = parsed.progress;
+        }
       }
       this.callbacks.onRemoteState(parsed);
     });
@@ -879,6 +937,7 @@ export class NetworkManager {
       this.emitRoster();
     }
     this.callbacks.onFinishUpdate(this.getPlayers());
+    this.callbacks.onEndlessUpdate(this.getPlayers());
   }
 
   private toArrayBuffer(data: unknown): ArrayBuffer | null {
@@ -917,16 +976,51 @@ export class NetworkManager {
 
   public triggerSyncCountdown(): void {
     if (!this.roomCode || !this.isHost) return;
+    let endlessSeed: number | undefined;
+    if (this.currentTrackId === ENDLESS_TRACK_ID) {
+      this.currentEndlessSeed = ((Math.random() * 0xffffffff) >>> 0) || 1;
+      endlessSeed = this.currentEndlessSeed;
+    }
     this.players.forEach((p) => {
       p.finishTimeMs = null;
       p.cpIndex = 0;
       p.progress = 0;
+      p.endlessDistance = 0;
+      p.endlessEliminated = false;
     });
     this.broadcastRoster();
 
     const startAtEpoch = Date.now() + 260;
-    this.broadcastCtrl({ type: 'countdown', startAtEpoch });
-    this.callbacks.onCountdownTrigger(260);
+    this.broadcastCtrl(
+      endlessSeed !== undefined
+        ? { type: 'countdown', startAtEpoch, endlessSeed }
+        : { type: 'countdown', startAtEpoch }
+    );
+    this.callbacks.onCountdownTrigger(260, endlessSeed);
+  }
+
+  public reportEndlessEliminated(distanceMeters: number, cpCount: number): void {
+    const me = this.players.get(this.localId);
+    if (me) {
+      me.endlessEliminated = true;
+      me.endlessDistance = distanceMeters;
+      me.cpIndex = cpCount;
+      me.progress = distanceMeters;
+    }
+    if (this.roomCode) {
+      this.broadcastCtrl({
+        type: 'endless_eliminated',
+        id: this.localId,
+        distanceMeters,
+        cpCount,
+      });
+      if (this.isHost) {
+        this.broadcastRoster();
+      } else {
+        this.emitRoster();
+      }
+    }
+    this.callbacks.onEndlessUpdate(this.getPlayers());
   }
 
   public reportLocalFinish(finishTimeMs: number): void {
@@ -988,7 +1082,7 @@ export class NetworkManager {
   }
 
   private buildCupTrackOrder(config: CupConfig): TrackId[] {
-    const allIds = TRACK_PRESETS.map((p) => p.id);
+    const allIds = STANDARD_TRACK_PRESETS.map((p) => p.id);
     const total = config.totalRounds;
     const order: TrackId[] = [];
 
@@ -1255,6 +1349,8 @@ export class NetworkManager {
       me.finishTimeMs = null;
       me.cpIndex = 0;
       me.progress = 0;
+      me.endlessDistance = 0;
+      me.endlessEliminated = false;
     }
   }
 
@@ -1282,6 +1378,9 @@ export class NetworkManager {
     if (me) {
       me.cpIndex = cpIndex;
       me.progress = progress;
+      if (this.currentTrackId === ENDLESS_TRACK_ID && !me.endlessEliminated) {
+        me.endlessDistance = progress;
+      }
     }
 
     if (!this.roomCode || this.stateConns.size === 0) return;
