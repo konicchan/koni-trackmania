@@ -42,6 +42,15 @@
           <select id="track-select" aria-label="选择赛道"></select>
         </div>
 
+        <div class="endless-diff-row hidden" id="endless-difficulty-row">
+          <span class="endless-diff-label">难度</span>
+          <div class="endless-diff-pills" role="group" aria-label="无尽生存难度">
+            <button type="button" class="endless-diff-btn" data-diff="easy">简单</button>
+            <button type="button" class="endless-diff-btn selected" data-diff="normal">中等</button>
+            <button type="button" class="endless-diff-btn" data-diff="hard">困难</button>
+          </div>
+        </div>
+
         <div class="backup-strip" id="backup-strip">
           <span class="backup-strip-title">💾 存档备份</span>
           <button

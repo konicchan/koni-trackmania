@@ -5,12 +5,21 @@ import {
   STANDARD_TRACK_PRESETS,
   TrackId,
 } from '../track/TrackRegistry';
-import { DEFAULT_TUNING, PbGhostData, VehicleTuning } from '../types';
+import {
+  DEFAULT_ENDLESS_DIFFICULTY,
+  DEFAULT_TUNING,
+  ENDLESS_DIFFICULTY_IDS,
+  EndlessDifficultyId,
+  isValidEndlessDifficulty,
+  PbGhostData,
+  VehicleTuning,
+} from '../types';
 
 export const PB_TIME_KEY = 'tm_stadium_pb_ms';
 export const PB_SPLITS_KEY = 'tm_stadium_pb_splits';
 export const PB_GHOST_STORAGE_KEY = 'tm_stadium_pb_ghost_v1';
 export const ENDLESS_BEST_DISTANCE_KEY = 'tm_stadium_endless_best_dist_v1';
+export const ENDLESS_DIFFICULTY_STORAGE_KEY = 'tm_stadium_endless_difficulty_v1';
 export const TRACK_STORAGE_KEY = 'tm_stadium_track_id_v1';
 export const PB_GHOST_ENABLED_KEY = 'tm_stadium_pb_ghost_enabled_v1';
 export const INPUT_OVERLAY_ENABLED_KEY = 'tm_stadium_input_overlay_v1';
@@ -34,6 +43,39 @@ export function getPbGhostStorageKey(trackId: TrackId): string {
   return trackId === DEFAULT_TRACK_ID ? PB_GHOST_STORAGE_KEY : `${PB_GHOST_STORAGE_KEY}_${trackId}`;
 }
 
+export function getEndlessBestDistanceKey(difficulty: EndlessDifficultyId): string {
+  return `tm_stadium_endless_best_dist_${difficulty}_v1`;
+}
+
+export function readEndlessBestDistance(difficulty: EndlessDifficultyId): number | null {
+  try {
+    const raw = localStorage.getItem(getEndlessBestDistanceKey(difficulty));
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+    if (difficulty === 'easy') {
+      const legacy = localStorage.getItem(ENDLESS_BEST_DISTANCE_KEY);
+      if (legacy !== null) {
+        const n = Number(legacy);
+        if (Number.isFinite(n) && n > 0) return Math.floor(n);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeEndlessBestDistance(difficulty: EndlessDifficultyId, meters: number): void {
+  if (!Number.isFinite(meters) || meters <= 0) return;
+  try {
+    localStorage.setItem(getEndlessBestDistanceKey(difficulty), String(Math.floor(meters)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export interface TrackBackupEntry {
   pbTimeMs?: number;
   pbSplits?: number[];
@@ -42,6 +84,7 @@ export interface TrackBackupEntry {
 
 export interface BackupPreferences {
   trackId?: TrackId;
+  endlessDifficulty?: EndlessDifficultyId;
   pbGhostEnabled?: boolean;
   inputOverlayEnabled?: boolean;
   minimapEnabled?: boolean;
@@ -60,6 +103,7 @@ export interface SaveBackupV1 {
   exportedAt: string;
   app: 'TM Stadium P2P';
   tracks: Partial<Record<TrackId, TrackBackupEntry>>;
+  endlessBestDistances?: Partial<Record<EndlessDifficultyId, number>>;
   profile?: SaveBackupProfile;
 }
 
@@ -75,6 +119,7 @@ export interface LocalTrackSummary {
 
 export interface LocalSaveSummary {
   tracks: LocalTrackSummary[];
+  endlessBestDistances: Record<EndlessDifficultyId, number | null>;
   profile: Required<Pick<SaveBackupProfile, 'playerName' | 'carColor' | 'tuning'>> & {
     preferences: Required<BackupPreferences>;
   };
@@ -219,10 +264,17 @@ export function inspectLocalSaveSummary(fallback?: {
     };
   });
 
+  const endlessBestDistances: Record<EndlessDifficultyId, number | null> = {
+    easy: readEndlessBestDistance('easy'),
+    normal: readEndlessBestDistance('normal'),
+    hard: readEndlessBestDistance('hard'),
+  };
+
   let playerName = (fallback?.playerName ?? 'Racer').trim().slice(0, 12) || 'Racer';
   let carColor = isValidHexColor(fallback?.carColor) ? fallback!.carColor.toUpperCase() : '#FFE600';
   let tuning = sanitizeTuning(fallback?.tuning);
   let trackId: TrackId = DEFAULT_TRACK_ID;
+  let endlessDifficulty: EndlessDifficultyId = DEFAULT_ENDLESS_DIFFICULTY;
   let pbGhostEnabled = true;
   let inputOverlayEnabled = false;
   let minimapEnabled = true;
@@ -244,6 +296,10 @@ export function inspectLocalSaveSummary(fallback?: {
     if (isValidTrackId(savedTrack)) {
       trackId = savedTrack;
     }
+    const savedEndlessDiff = localStorage.getItem(ENDLESS_DIFFICULTY_STORAGE_KEY);
+    if (isValidEndlessDifficulty(savedEndlessDiff)) {
+      endlessDifficulty = savedEndlessDiff;
+    }
     const savedGhostPref = localStorage.getItem(PB_GHOST_ENABLED_KEY);
     if (savedGhostPref === '0') pbGhostEnabled = false;
     const savedInputPref = localStorage.getItem(INPUT_OVERLAY_ENABLED_KEY);
@@ -256,12 +312,14 @@ export function inspectLocalSaveSummary(fallback?: {
 
   return {
     tracks,
+    endlessBestDistances,
     profile: {
       playerName,
       carColor,
       tuning,
       preferences: {
         trackId,
+        endlessDifficulty,
         pbGhostEnabled,
         inputOverlayEnabled,
         minimapEnabled,
@@ -314,6 +372,19 @@ export function buildSaveBackup(options: ExportBackupOptions): SaveBackupV1 {
     app: 'TM Stadium P2P',
     tracks,
   };
+
+  if (options.includePbTime) {
+    const endlessBest: Partial<Record<EndlessDifficultyId, number>> = {};
+    for (const diff of ENDLESS_DIFFICULTY_IDS) {
+      const dist = readEndlessBestDistance(diff);
+      if (dist !== null && dist > 0) {
+        endlessBest[diff] = Math.floor(dist);
+      }
+    }
+    if (Object.keys(endlessBest).length > 0) {
+      backup.endlessBestDistances = endlessBest;
+    }
+  }
 
   if (options.includeProfile) {
     backup.profile = {
@@ -387,6 +458,21 @@ export function parseAndValidateBackup(rawText: string): ParseBackupResult {
     }
   }
 
+  let cleanEndlessBest: Partial<Record<EndlessDifficultyId, number>> | undefined;
+  if (root.endlessBestDistances && typeof root.endlessBestDistances === 'object' && !Array.isArray(root.endlessBestDistances)) {
+    const rawEndless = root.endlessBestDistances as Record<string, unknown>;
+    const collected: Partial<Record<EndlessDifficultyId, number>> = {};
+    for (const diff of ENDLESS_DIFFICULTY_IDS) {
+      const v = rawEndless[diff];
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        collected[diff] = Math.floor(v);
+      }
+    }
+    if (Object.keys(collected).length > 0) {
+      cleanEndlessBest = collected;
+    }
+  }
+
   let cleanProfile: SaveBackupProfile | undefined;
   if (root.profile !== undefined) {
     if (!root.profile || typeof root.profile !== 'object' || Array.isArray(root.profile)) {
@@ -408,6 +494,7 @@ export function parseAndValidateBackup(rawText: string): ParseBackupResult {
       const rpref = rp.preferences as Record<string, unknown>;
       const prefs: BackupPreferences = {};
       if (isValidTrackId(rpref.trackId)) prefs.trackId = rpref.trackId;
+      if (isValidEndlessDifficulty(rpref.endlessDifficulty)) prefs.endlessDifficulty = rpref.endlessDifficulty;
       if (typeof rpref.pbGhostEnabled === 'boolean') prefs.pbGhostEnabled = rpref.pbGhostEnabled;
       if (typeof rpref.inputOverlayEnabled === 'boolean') prefs.inputOverlayEnabled = rpref.inputOverlayEnabled;
       if (typeof rpref.minimapEnabled === 'boolean') prefs.minimapEnabled = rpref.minimapEnabled;
@@ -421,7 +508,7 @@ export function parseAndValidateBackup(rawText: string): ParseBackupResult {
     }
   }
 
-  if (Object.keys(cleanTracks).length === 0 && !cleanProfile) {
+  if (Object.keys(cleanTracks).length === 0 && !cleanEndlessBest && !cleanProfile) {
     return { ok: false, error: '备份文件中未包含任何可恢复的赛道记录或涂装调参' };
   }
 
@@ -433,6 +520,7 @@ export function parseAndValidateBackup(rawText: string): ParseBackupResult {
       exportedAt: typeof root.exportedAt === 'string' ? root.exportedAt : new Date().toISOString(),
       app: 'TM Stadium P2P',
       tracks: cleanTracks,
+      ...(cleanEndlessBest ? { endlessBestDistances: cleanEndlessBest } : {}),
       ...(cleanProfile ? { profile: cleanProfile } : {}),
     },
   };
@@ -504,6 +592,27 @@ export function applySaveBackup(backup: SaveBackupV1, options: ImportBackupOptio
     }
   }
 
+  if (backup.endlessBestDistances) {
+    let anyEndlessInBackup = false;
+    let updatedAnyEndless = false;
+    for (const diff of ENDLESS_DIFFICULTY_IDS) {
+      const incoming = backup.endlessBestDistances[diff];
+      if (typeof incoming !== 'number' || !Number.isFinite(incoming) || incoming <= 0) continue;
+      anyEndlessInBackup = true;
+      const local = readEndlessBestDistance(diff);
+      const shouldWrite =
+        options.strategy === 'overwrite' || local === null || Math.floor(incoming) > local;
+      if (shouldWrite) {
+        writeEndlessBestDistance(diff, incoming);
+        updatedAnyEndless = true;
+      }
+    }
+    if (anyEndlessInBackup) {
+      if (updatedAnyEndless) updatedTracks++;
+      else skippedTracks++;
+    }
+  }
+
   if (options.includeProfile && backup.profile) {
     try {
       const p = backup.profile;
@@ -519,6 +628,9 @@ export function applySaveBackup(backup: SaveBackupV1, options: ImportBackupOptio
       if (p.preferences) {
         if (p.preferences.trackId && isValidTrackId(p.preferences.trackId)) {
           localStorage.setItem(TRACK_STORAGE_KEY, p.preferences.trackId);
+        }
+        if (p.preferences.endlessDifficulty && isValidEndlessDifficulty(p.preferences.endlessDifficulty)) {
+          localStorage.setItem(ENDLESS_DIFFICULTY_STORAGE_KEY, p.preferences.endlessDifficulty);
         }
         if (typeof p.preferences.pbGhostEnabled === 'boolean') {
           localStorage.setItem(PB_GHOST_ENABLED_KEY, p.preferences.pbGhostEnabled ? '1' : '0');

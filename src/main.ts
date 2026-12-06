@@ -33,7 +33,7 @@ import {
   applySaveBackup,
   buildBackupFilename,
   buildSaveBackup,
-  ENDLESS_BEST_DISTANCE_KEY,
+  ENDLESS_DIFFICULTY_STORAGE_KEY,
   ExportBackupOptions,
   getPbSplitsStorageKey,
   getPbTimeStorageKey,
@@ -43,12 +43,19 @@ import {
   inspectLocalSaveSummary,
   MINIMAP_ENABLED_KEY,
   PB_GHOST_ENABLED_KEY,
+  readEndlessBestDistance,
   SaveBackupV1,
   TRACK_STORAGE_KEY,
+  writeEndlessBestDistance,
 } from './storage/SaveBackup';
 import {
   CupState,
   DEFAULT_CUP_CONFIG,
+  DEFAULT_ENDLESS_DIFFICULTY,
+  ENDLESS_DIFFICULTY_PRESETS,
+  EndlessDifficultyId,
+  EndlessDifficultyPreset,
+  isValidEndlessDifficulty,
   packInputMask,
   RoomPlayerInfo,
   SLOT_COLORS,
@@ -67,10 +74,6 @@ interface PracticeSnapshot {
   currentProgress: number;
   wasBoosting: boolean;
 }
-
-const ENDLESS_INITIAL_TIME_MS = 20000;
-const ENDLESS_CP_BONUS_MS = 11000;
-const ENDLESS_MAX_TIME_MS = 45000;
 
 function generateRandomSeed(): number {
   return ((Math.random() * 0xffffffff) >>> 0) || 1;
@@ -135,9 +138,10 @@ class GameApp {
   private spectateTargetId: string | null = null;
 
   // Endless Survival Mode state
+  private endlessDifficulty: EndlessDifficultyId = DEFAULT_ENDLESS_DIFFICULTY;
   private endlessSeed = 1;
   private endlessStartOffsetS = 0;
-  private endlessRemainingMs = ENDLESS_INITIAL_TIME_MS;
+  private endlessRemainingMs = ENDLESS_DIFFICULTY_PRESETS[DEFAULT_ENDLESS_DIFFICULTY].initialTimeMs;
   private endlessMaxDistance = 0;
   private endlessCpCount = 0;
   private endlessLastCpSpeed = 0;
@@ -154,6 +158,10 @@ class GameApp {
 
   private get isEndlessMode(): boolean {
     return isEndlessTrackId(this.currentTrackId);
+  }
+
+  private get endlessPreset(): EndlessDifficultyPreset {
+    return ENDLESS_DIFFICULTY_PRESETS[this.endlessDifficulty];
   }
 
   // Custom Cup / Rounds Points Mode local lap state
@@ -188,6 +196,8 @@ class GameApp {
     const initialTrackId = this.resolveInitialTrackId();
     this.currentTrackId = initialTrackId;
     const bootEndless = isEndlessTrackId(initialTrackId);
+    this.endlessDifficulty = this.loadEndlessDifficultyFromStorage();
+    this.endlessRemainingMs = this.endlessPreset.initialTimeMs;
     this.loadEndlessBestFromStorage();
     if (!bootEndless) {
       this.loadTrackPbFromStorage(initialTrackId);
@@ -280,12 +290,20 @@ class GameApp {
         const ghost = this.ghosts.get(state.id);
         if (ghost) ghost.pushState(state);
       },
-      onCountdownTrigger: (delayMs, endlessSeed) => {
-        if (this.isEndlessMode && endlessSeed !== undefined) {
-          this.rebuildEndlessTrack(endlessSeed);
-          this.resetForNewRace();
-          this.physics.freezeAtRest();
-          this.controlsLocked = true;
+      onCountdownTrigger: (delayMs, endlessSeed, endlessDifficulty) => {
+        if (this.isEndlessMode) {
+          if (endlessDifficulty && isValidEndlessDifficulty(endlessDifficulty)) {
+            this.endlessDifficulty = endlessDifficulty;
+            this.loadEndlessBestFromStorage();
+            this.hud.setEndlessDifficulty(endlessDifficulty);
+            this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
+          }
+          if (endlessSeed !== undefined) {
+            this.rebuildEndlessTrack(endlessSeed);
+            this.resetForNewRace();
+            this.physics.freezeAtRest();
+            this.controlsLocked = true;
+          }
         }
         window.setTimeout(() => this.startCountdown(), delayMs);
       },
@@ -298,8 +316,8 @@ class GameApp {
           this.refreshSpectateTarget();
         }
       },
-      onTrackChange: (trackId, endlessSeed) => {
-        this.switchTrack(trackId, { broadcast: false, endlessSeed });
+      onTrackChange: (trackId, endlessSeed, endlessDifficulty) => {
+        this.switchTrack(trackId, { broadcast: false, endlessSeed, endlessDifficulty });
       },
       onEndlessUpdate: (players) => {
         if (this.isEndlessMode && this.finished) {
@@ -396,6 +414,9 @@ class GameApp {
       onTrackChange: (trackId) => {
         this.switchTrack(trackId, { broadcast: true });
       },
+      onEndlessDifficultyChange: (difficulty) => {
+        this.setEndlessDifficulty(difficulty, { broadcast: true });
+      },
       onTogglePbGhost: () => {
         this.pbGhostEnabled = !this.pbGhostEnabled;
         try {
@@ -430,7 +451,8 @@ class GameApp {
               this.endlessMaxDistance,
               this.endlessCpCount,
               this.endlessLastFinishIsNewBest,
-              this.network.getPlayers()
+              this.network.getPlayers(),
+              this.endlessPreset.label
             );
             return;
           }
@@ -472,12 +494,14 @@ class GameApp {
     this.hud.setBackupSummaryCount(this.getBackupSummary());
     this.hud.setCameraLabel(this.camController.mode);
     this.hud.setSelectedTrack(initialTrackId);
+    this.hud.setEndlessDifficulty(this.endlessDifficulty);
+    this.network.setEndlessDifficulty(this.endlessDifficulty);
     this.network.setTrackId(initialTrackId);
 
     if (bootEndless) {
       this.rebuildEndlessTrack(this.network.getEndlessSeed());
       this.hud.setEndlessMode(true);
-      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
     } else {
       this.hud.setPersonalBest(this.pbTimeMs);
     }
@@ -560,6 +584,7 @@ class GameApp {
           trackName: this.isEndlessMode ? getTrackPreset(ENDLESS_TRACK_ID).name : this.track.name,
           trackLength: this.isEndlessMode ? 0 : Math.round(this.track.totalLength),
           isEndless: this.isEndlessMode,
+          endlessDifficulty: this.endlessDifficulty,
           endlessSeed: this.endlessSeed,
           endlessRemainingMs: Math.round(this.endlessRemainingMs),
           endlessDistance: Math.round(this.endlessMaxDistance * 10) / 10,
@@ -662,7 +687,8 @@ class GameApp {
       this.hud.setCanShareGhost(this.pbGhost.hasRecording());
     }
 
-    // Hot-reload profile (livery, tuning, driver name, HUD toggles)
+    // Hot-reload profile (livery, tuning, driver name, HUD toggles, endless difficulty)
+    let importedEndlessDiffChanged = false;
     if (res.appliedProfile && backup.profile) {
       const p = backup.profile;
       if (p.playerName) {
@@ -693,6 +719,29 @@ class GameApp {
           this.minimapEnabled = p.preferences.minimapEnabled;
           this.minimap.setVisible(this.minimapEnabled);
         }
+        if (
+          p.preferences.endlessDifficulty &&
+          isValidEndlessDifficulty(p.preferences.endlessDifficulty) &&
+          !this.isInMultiplayerRoom()
+        ) {
+          if (p.preferences.endlessDifficulty !== this.endlessDifficulty) {
+            this.endlessDifficulty = p.preferences.endlessDifficulty;
+            importedEndlessDiffChanged = true;
+          }
+          this.hud.setEndlessDifficulty(this.endlessDifficulty);
+          this.network.setEndlessDifficulty(this.endlessDifficulty);
+        }
+      }
+    }
+
+    // Hot-reload Endless Best Distance (and rebuild if difficulty changed while in Endless mode)
+    this.loadEndlessBestFromStorage();
+    if (this.isEndlessMode) {
+      this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
+      if (importedEndlessDiffChanged && !this.isInMultiplayerRoom()) {
+        this.network.setTrackId(ENDLESS_TRACK_ID);
+        this.rebuildEndlessTrack(this.network.getEndlessSeed());
+        this.resetForNewRace();
       }
     }
 
@@ -734,27 +783,24 @@ class GameApp {
     }
   }
 
-  private loadEndlessBestFromStorage(): void {
-    this.endlessBestDistance = null;
+  private loadEndlessDifficultyFromStorage(): EndlessDifficultyId {
     try {
-      const raw = localStorage.getItem(ENDLESS_BEST_DISTANCE_KEY);
-      if (raw) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          this.endlessBestDistance = parsed;
-        }
+      const raw = localStorage.getItem(ENDLESS_DIFFICULTY_STORAGE_KEY);
+      if (isValidEndlessDifficulty(raw)) {
+        return raw;
       }
     } catch {
       // ignore invalid storage
     }
+    return DEFAULT_ENDLESS_DIFFICULTY;
+  }
+
+  private loadEndlessBestFromStorage(): void {
+    this.endlessBestDistance = readEndlessBestDistance(this.endlessDifficulty);
   }
 
   private saveEndlessBestToStorage(distanceMeters: number): void {
-    try {
-      localStorage.setItem(ENDLESS_BEST_DISTANCE_KEY, String(Math.floor(distanceMeters)));
-    } catch {
-      // ignore storage quota errors
-    }
+    writeEndlessBestDistance(this.endlessDifficulty, distanceMeters);
   }
 
   private disposeEndlessManager(): void {
@@ -769,7 +815,7 @@ class GameApp {
     this.disposeEndlessManager();
     this.endlessSeed = (seed >>> 0) || 1;
     this.collider = new TrackCollider();
-    this.endlessManager = new EndlessTrackManager(this.collider, this.endlessSeed);
+    this.endlessManager = new EndlessTrackManager(this.collider, this.endlessSeed, this.endlessDifficulty);
     this.scene.add(this.endlessManager.group);
     this.endlessStartOffsetS = this.endlessManager.getCheckpoint(0)?.sTotal ?? 0;
     this.endlessActiveChunkIdx = 0;
@@ -779,6 +825,62 @@ class GameApp {
     this.endlessCurrentSpeedScale = 1.0;
     this.environment.applyBlendedTheme(blend.fromTheme, blend.toTheme, blend.alpha);
     this.minimap.setEndlessData(this.endlessManager.getMinimapSnapshot(0), blend.fromTheme.arenaGlow, 0);
+  }
+
+  public setEndlessDifficulty(
+    difficulty: EndlessDifficultyId,
+    options?: { broadcast?: boolean; silent?: boolean; endlessSeed?: number }
+  ): void {
+    if (!isValidEndlessDifficulty(difficulty)) return;
+    const shouldBroadcast = options?.broadcast !== false;
+
+    if (shouldBroadcast && this.isInMultiplayerRoom() && !this.network.getIsHost()) {
+      return;
+    }
+
+    if (difficulty === this.endlessDifficulty && options?.endlessSeed === undefined) {
+      this.hud.setEndlessDifficulty(difficulty);
+      return;
+    }
+
+    this.endlessDifficulty = difficulty;
+    if (!this.isInMultiplayerRoom()) {
+      try {
+        localStorage.setItem(ENDLESS_DIFFICULTY_STORAGE_KEY, difficulty);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+
+    this.loadEndlessBestFromStorage();
+    const preset = this.endlessPreset;
+    this.hud.setEndlessDifficulty(difficulty);
+    this.hud.setEndlessBestDistance(this.endlessBestDistance, preset.label);
+
+    if (this.isEndlessMode) {
+      let seed: number;
+      if (shouldBroadcast && this.isInMultiplayerRoom() && this.network.getIsHost()) {
+        this.network.setEndlessDifficulty(difficulty);
+        seed = this.network.getEndlessSeed();
+      } else if (shouldBroadcast) {
+        this.network.setEndlessDifficulty(difficulty);
+        this.network.setTrackId(ENDLESS_TRACK_ID);
+        seed = this.network.getEndlessSeed();
+      } else {
+        seed = options?.endlessSeed ?? generateRandomSeed();
+      }
+      this.rebuildEndlessTrack(seed);
+      this.resetForNewRace();
+    } else if (!this.isInMultiplayerRoom()) {
+      this.network.setEndlessDifficulty(difficulty);
+    }
+
+    if (!options?.silent) {
+      this.hud.showPracticeToast(
+        `无尽难度 · ${preset.label} (${preset.initialTimeMs / 1000}s / +${preset.cpBonusMs / 1000}s)`,
+        'load'
+      );
+    }
   }
 
   private handleGlobalKeyDown = (e: KeyboardEvent): void => {
@@ -859,11 +961,25 @@ class GameApp {
 
   public switchTrack(
     trackId: TrackId,
-    options?: { broadcast?: boolean; silent?: boolean; endlessSeed?: number }
+    options?: {
+      broadcast?: boolean;
+      silent?: boolean;
+      endlessSeed?: number;
+      endlessDifficulty?: EndlessDifficultyId;
+    }
   ): void {
     if (!isValidTrackId(trackId)) return;
     if (this.replayController.active) this.exitReplayMode();
     const shouldBroadcast = options?.broadcast !== false;
+
+    const prevDifficulty = this.endlessDifficulty;
+    let difficultyChanged = false;
+    if (options?.endlessDifficulty && isValidEndlessDifficulty(options.endlessDifficulty)) {
+      difficultyChanged = options.endlessDifficulty !== prevDifficulty;
+      this.endlessDifficulty = options.endlessDifficulty;
+      this.loadEndlessBestFromStorage();
+      this.hud.setEndlessDifficulty(this.endlessDifficulty);
+    }
 
     if (trackId === this.currentTrackId) {
       if (isEndlessTrackId(trackId)) {
@@ -871,9 +987,20 @@ class GameApp {
           this.network.setTrackId(trackId);
           this.rebuildEndlessTrack(this.network.getEndlessSeed());
           this.resetForNewRace();
-        } else if (options?.endlessSeed !== undefined && options.endlessSeed !== this.endlessSeed) {
-          this.rebuildEndlessTrack(options.endlessSeed);
+        } else if (
+          difficultyChanged ||
+          (options?.endlessSeed !== undefined && options.endlessSeed !== this.endlessSeed)
+        ) {
+          this.rebuildEndlessTrack(options?.endlessSeed ?? this.endlessSeed);
+          this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
           this.resetForNewRace();
+          if (difficultyChanged && !options?.silent) {
+            const preset = this.endlessPreset;
+            this.hud.showPracticeToast(
+              `无尽难度 · ${preset.label} (${preset.initialTimeMs / 1000}s / +${preset.cpBonusMs / 1000}s)`,
+              'load'
+            );
+          }
         }
       } else if (shouldBroadcast) {
         this.network.setTrackId(trackId);
@@ -908,6 +1035,7 @@ class GameApp {
 
     if (switchingToEndless) {
       if (shouldBroadcast) {
+        this.network.setEndlessDifficulty(this.endlessDifficulty);
         this.network.setTrackId(trackId);
       }
       const seed =
@@ -919,14 +1047,15 @@ class GameApp {
       this.minimap.setEndlessMode(true);
       this.rebuildEndlessTrack(seed);
       this.loadEndlessBestFromStorage();
+      this.hud.setEndlessDifficulty(this.endlessDifficulty);
       this.hud.setEndlessMode(true);
-      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
       this.hud.setSelectedTrack(trackId);
 
       this.resetForNewRace();
 
       if (!options?.silent) {
-        this.hud.showPracticeToast(`模式 · ${getTrackPreset(ENDLESS_TRACK_ID).name}`, 'load');
+        this.hud.showPracticeToast(`模式 · ${getTrackPreset(ENDLESS_TRACK_ID).name} (${this.endlessPreset.label})`, 'load');
       }
       return;
     }
@@ -1137,7 +1266,8 @@ class GameApp {
             this.endlessMaxDistance,
             this.endlessCpCount,
             this.endlessLastFinishIsNewBest,
-            this.network.getPlayers()
+            this.network.getPlayers(),
+            this.endlessPreset.label
           );
         } else if (!this.isCupActive()) {
           this.hud.showFinishModal(
@@ -1473,7 +1603,7 @@ class GameApp {
     // Reset Endless Survival run state
     this.endlessStartOffsetS =
       this.isEndlessMode && this.endlessManager ? (this.endlessManager.getCheckpoint(0)?.sTotal ?? 0) : 0;
-    this.endlessRemainingMs = ENDLESS_INITIAL_TIME_MS;
+    this.endlessRemainingMs = this.endlessPreset.initialTimeMs;
     this.endlessMaxDistance = 0;
     this.endlessCpCount = 0;
     this.endlessLastCpSpeed = 0;
@@ -1567,18 +1697,19 @@ class GameApp {
         const vertical = Math.abs(this.cpRelVec.dot(nextCp.up));
 
         if (Math.abs(along) < 7.0 && lateral < nextCp.halfWidth + 5.0 && vertical < 11.0) {
+          const preset = this.endlessPreset;
           this.endlessCpCount = nextCpIdx;
           this.activeCpIndex = nextCpIdx;
           const fwdSpeed = this.physics.velocity.dot(nextCp.tangent);
           this.endlessLastCpSpeed = THREE.MathUtils.clamp(fwdSpeed, 0, 95);
-          this.endlessRemainingMs = Math.min(ENDLESS_MAX_TIME_MS, this.endlessRemainingMs + ENDLESS_CP_BONUS_MS);
+          this.endlessRemainingMs = Math.min(preset.maxTimeMs, this.endlessRemainingMs + preset.cpBonusMs);
           if (this.endlessRemainingMs >= 5000) {
             this.endlessLastWarnSec = 5;
           } else {
             this.endlessLastWarnSec = Math.ceil(this.endlessRemainingMs / 1000);
           }
           manager.flashCheckpoint(nextCpIdx);
-          this.hud.showEndlessTimeBonus(ENDLESS_CP_BONUS_MS / 1000, this.endlessCpCount);
+          this.hud.showEndlessTimeBonus(preset.cpBonusMs / 1000, this.endlessCpCount);
           this.sound.playCheckpoint(true);
         }
       }
@@ -1601,7 +1732,7 @@ class GameApp {
     ) {
       this.endlessBestDistance = distFloor;
       this.saveEndlessBestToStorage(distFloor);
-      this.hud.setEndlessBestDistance(this.endlessBestDistance);
+      this.hud.setEndlessBestDistance(this.endlessBestDistance, this.endlessPreset.label);
       isNewBest = true;
     }
     this.endlessLastFinishIsNewBest = isNewBest;
@@ -1622,7 +1753,8 @@ class GameApp {
         this.endlessMaxDistance,
         this.endlessCpCount,
         isNewBest,
-        this.network.getPlayers()
+        this.network.getPlayers(),
+        this.endlessPreset.label
       );
     }
   }
@@ -2136,6 +2268,7 @@ class GameApp {
       hudRoot.dataset.cupLap = String(this.cupCurrentLap);
       hudRoot.dataset.trackId = this.currentTrackId;
       hudRoot.dataset.endless = this.isEndlessMode ? '1' : '0';
+      hudRoot.dataset.endlessDifficulty = this.endlessDifficulty;
     }
 
     // Update Bottom-Left Scheme B Minimap (local car arrow + multiplayer rival dots only; follows focal car in Endless spectate)

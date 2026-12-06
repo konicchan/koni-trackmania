@@ -132,6 +132,62 @@ export interface RoomPlayerInfo {
   endlessEliminated?: boolean;
 }
 
+export type EndlessDifficultyId = 'easy' | 'normal' | 'hard';
+export const DEFAULT_ENDLESS_DIFFICULTY: EndlessDifficultyId = 'normal';
+export const ENDLESS_DIFFICULTY_IDS: readonly EndlessDifficultyId[] = ['easy', 'normal', 'hard'] as const;
+
+export interface EndlessDifficultyPreset {
+  id: EndlessDifficultyId;
+  label: string;
+  initialTimeMs: number;
+  cpBonusMs: number;
+  maxTimeMs: number;
+  rampDistanceM: number;
+  startHalfWidth: number;
+  endHalfWidth: number;
+  maxSpeedScale: number;
+}
+
+export const ENDLESS_DIFFICULTY_PRESETS: Record<EndlessDifficultyId, EndlessDifficultyPreset> = {
+  easy: {
+    id: 'easy',
+    label: '简单',
+    initialTimeMs: 20000,
+    cpBonusMs: 11000,
+    maxTimeMs: 45000,
+    rampDistanceM: 4000,
+    startHalfWidth: 10.5,
+    endHalfWidth: 8.0,
+    maxSpeedScale: 1.18,
+  },
+  normal: {
+    id: 'normal',
+    label: '中等',
+    initialTimeMs: 18000,
+    cpBonusMs: 8000,
+    maxTimeMs: 32000,
+    rampDistanceM: 3000,
+    startHalfWidth: 10.0,
+    endHalfWidth: 7.2,
+    maxSpeedScale: 1.18,
+  },
+  hard: {
+    id: 'hard',
+    label: '困难',
+    initialTimeMs: 15000,
+    cpBonusMs: 5000,
+    maxTimeMs: 22000,
+    rampDistanceM: 2200,
+    startHalfWidth: 9.2,
+    endHalfWidth: 6.6,
+    maxSpeedScale: 1.18,
+  },
+};
+
+export function isValidEndlessDifficulty(value: unknown): value is EndlessDifficultyId {
+  return value === 'easy' || value === 'normal' || value === 'hard';
+}
+
 export type CupFinishRule = 'instant' | 'countdown' | 'wait_all';
 export type CupMapRotation = 'single' | 'cycle' | 'random';
 

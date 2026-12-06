@@ -4,11 +4,16 @@ import {
   CupMapRotation,
   CupState,
   DEFAULT_CUP_CONFIG,
+  DEFAULT_ENDLESS_DIFFICULTY,
   DEFAULT_TUNING,
+  ENDLESS_DIFFICULTY_IDS,
+  ENDLESS_DIFFICULTY_PRESETS,
+  EndlessDifficultyId,
   INPUT_MASK_A,
   INPUT_MASK_D,
   INPUT_MASK_S,
   INPUT_MASK_W,
+  isValidEndlessDifficulty,
   parsePointsPerRank,
   RoomPlayerInfo,
   SLOT_COLORS,
@@ -39,6 +44,7 @@ export interface HudCallbacks {
   onNameChange: (name: string) => void;
   onColorChange: (hexColor: string) => void;
   onTrackChange: (trackId: TrackId) => void;
+  onEndlessDifficultyChange: (difficulty: EndlessDifficultyId) => void;
   onTogglePbGhost: () => boolean;
   onToggleInputOverlay: () => boolean;
   onStartReplay: () => void;
@@ -127,6 +133,7 @@ export class HudManager {
 
   // Endless Survival HUD state
   private endlessMode = false;
+  private endlessDifficulty: EndlessDifficultyId = DEFAULT_ENDLESS_DIFFICULTY;
   private endlessBonusTimer: number | null = null;
   private endlessBonusActive = false;
   private lastEndlessCpCount = 0;
@@ -153,6 +160,10 @@ export class HudManager {
   private readonly netStatusEl = document.getElementById('net-status')!;
   private readonly playerNameInput = document.getElementById('player-name') as HTMLInputElement;
   private readonly trackSelect = document.getElementById('track-select') as HTMLSelectElement;
+  private readonly endlessDiffRow = document.getElementById('endless-difficulty-row')!;
+  private readonly endlessDiffBtns: HTMLButtonElement[] = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#endless-difficulty-row .endless-diff-btn')
+  );
   private readonly roomLobbyControls = document.getElementById('room-lobby-controls')!;
   private readonly roomActiveControls = document.getElementById('room-active-controls')!;
   private readonly displayRoomCodeEl = document.getElementById('display-room-code')!;
@@ -541,6 +552,16 @@ export class HudManager {
       }
     });
 
+    for (const btn of this.endlessDiffBtns) {
+      btn.addEventListener('click', () => {
+        blurBtn(btn);
+        const diff = btn.dataset.diff;
+        if (isValidEndlessDifficulty(diff)) {
+          callbacks.onEndlessDifficultyChange(diff);
+        }
+      });
+    }
+
     // Custom Car Color Picker (6 preset swatches + native color input, persisted to localStorage)
     const swatchNodes = document.querySelectorAll<HTMLButtonElement>('#color-picker-row .color-swatch');
     swatchNodes.forEach((btn) => this.colorSwatches.push(btn));
@@ -870,10 +891,20 @@ export class HudManager {
         }
       }
 
+      const hasEndlessRecords = ENDLESS_DIFFICULTY_IDS.some(
+        (d) => summary.endlessBestDistances[d] !== null
+      );
+      if (incPb && hasEndlessRecords) {
+        estBytes += 90;
+      }
+
       const parts: string[] = [];
       if (checkedTrackIds.length > 0 && (incPb || incGhost)) {
         parts.push(`${checkedTrackIds.length} 条赛道`);
         if (incGhost) parts.push(`${ghostCount} 份幽灵录像`);
+      }
+      if (incPb && hasEndlessRecords) {
+        parts.push('无尽生存纪录');
       }
       if (incProfile) parts.push('涂装与调参');
 
@@ -933,6 +964,34 @@ export class HudManager {
 
         label.append(left, badges);
         this.backupExportTracksEl.appendChild(label);
+      }
+
+      const endlessEntries = ENDLESS_DIFFICULTY_IDS.filter(
+        (d) => summary.endlessBestDistances[d] !== null
+      );
+      if (endlessEntries.length > 0) {
+        const row = document.createElement('div');
+        row.className = 'backup-track-item is-endless-summary';
+
+        const left = document.createElement('div');
+        left.className = 'backup-track-left';
+        const name = document.createElement('span');
+        name.className = 'backup-track-name';
+        name.textContent = '无尽生存';
+        left.append(name);
+
+        const badges = document.createElement('div');
+        badges.className = 'backup-track-badges';
+        for (const diff of endlessEntries) {
+          const dist = summary.endlessBestDistances[diff]!;
+          const pill = document.createElement('span');
+          pill.className = `backup-pill endless-${diff}`;
+          pill.textContent = `${ENDLESS_DIFFICULTY_PRESETS[diff].label} ${Math.floor(dist).toLocaleString('en-US')} m`;
+          badges.appendChild(pill);
+        }
+
+        row.append(left, badges);
+        this.backupExportTracksEl.appendChild(row);
       }
 
       this.backupExpColorChip.style.background = summary.profile.carColor;
@@ -1012,6 +1071,59 @@ export class HudManager {
 
         label.append(left, badges);
         this.backupImportTracksEl.appendChild(label);
+      }
+
+      if (backup.endlessBestDistances) {
+        const incomingDiffs = ENDLESS_DIFFICULTY_IDS.filter((d) => {
+          const v = backup.endlessBestDistances?.[d];
+          return typeof v === 'number' && Number.isFinite(v) && v > 0;
+        });
+        if (incomingDiffs.length > 0) {
+          anyCheckable = true;
+          const row = document.createElement('div');
+          row.className = 'backup-track-item is-endless-summary';
+
+          const left = document.createElement('div');
+          left.className = 'backup-track-left';
+          const name = document.createElement('span');
+          name.className = 'backup-track-name';
+          name.textContent = '无尽生存';
+          left.append(name);
+
+          const badges = document.createElement('div');
+          badges.className = 'backup-track-badges is-import';
+          let anyBetterOrNew = false;
+          let anyOverwrite = false;
+          for (const diff of incomingDiffs) {
+            const incoming = Math.floor(backup.endlessBestDistances[diff]!);
+            const local = summary.endlessBestDistances[diff];
+            const pill = document.createElement('span');
+            pill.className = `backup-pill endless-${diff}`;
+            pill.textContent = `${ENDLESS_DIFFICULTY_PRESETS[diff].label} ${incoming.toLocaleString('en-US')} m`;
+            badges.appendChild(pill);
+            if (local === null || incoming > local) {
+              anyBetterOrNew = true;
+            } else if (this.pendingImportStrategy === 'overwrite') {
+              anyOverwrite = true;
+            }
+          }
+
+          const cmpPill = document.createElement('span');
+          if (anyBetterOrNew) {
+            cmpPill.className = 'backup-pill better';
+            cmpPill.textContent = '✨ 将更新更远纪录';
+          } else if (anyOverwrite) {
+            cmpPill.className = 'backup-pill';
+            cmpPill.textContent = '将覆盖本地纪录';
+          } else {
+            cmpPill.className = 'backup-pill slower';
+            cmpPill.textContent = '本地纪录更远';
+          }
+          badges.appendChild(cmpPill);
+
+          row.append(left, badges);
+          this.backupImportTracksEl.appendChild(row);
+        }
       }
 
       if (!anyCheckable) {
@@ -1287,6 +1399,7 @@ export class HudManager {
 
   public setEndlessMode(enabled: boolean): void {
     this.endlessMode = enabled;
+    this.endlessDiffRow.classList.toggle('hidden', !enabled);
     this.endlessDistBadgeEl.classList.toggle('hidden', !enabled);
     this.btnTogglePbGhost.classList.toggle('hidden', enabled);
     this.btnToggleInputOverlay.classList.toggle('hidden', enabled);
@@ -1297,7 +1410,9 @@ export class HudManager {
     }
     this.btnStartRace.textContent = enabled ? '3-2-1 无尽同步发车' : '3-2-1 自由同步发车';
     if (this.pbLabelEl) {
-      this.pbLabelEl.textContent = enabled ? 'BEST' : 'PB';
+      this.pbLabelEl.textContent = enabled
+        ? `BEST·${ENDLESS_DIFFICULTY_PRESETS[this.endlessDifficulty].label}`
+        : 'PB';
     }
     this.lapTimerEl.classList.remove('endless-danger');
     this.cpBadgeEl.classList.remove('endless-bonus');
@@ -1309,8 +1424,22 @@ export class HudManager {
     this.syncCupControlsUi();
   }
 
-  public setEndlessBestDistance(meters: number | null): void {
+  public setEndlessDifficulty(difficulty: EndlessDifficultyId): void {
+    this.endlessDifficulty = difficulty;
+    for (const btn of this.endlessDiffBtns) {
+      btn.classList.toggle('selected', btn.dataset.diff === difficulty);
+    }
+    if (this.endlessMode && this.pbLabelEl) {
+      this.pbLabelEl.textContent = `BEST·${ENDLESS_DIFFICULTY_PRESETS[difficulty].label}`;
+    }
+  }
+
+  public setEndlessBestDistance(meters: number | null, difficultyLabel?: string): void {
     if (!this.endlessMode) return;
+    if (this.pbLabelEl) {
+      const label = difficultyLabel ?? ENDLESS_DIFFICULTY_PRESETS[this.endlessDifficulty].label;
+      this.pbLabelEl.textContent = `BEST·${label}`;
+    }
     this.pbTimeEl.textContent =
       meters !== null && Number.isFinite(meters) && meters > 0
         ? `${Math.floor(meters).toLocaleString('en-US')} m`
@@ -1762,6 +1891,10 @@ export class HudManager {
       : cupInProgress
       ? '杯赛进行中不可切换赛道'
       : '切换赛道';
+    for (const btn of this.endlessDiffBtns) {
+      btn.disabled = inRoomAsGuest;
+      btn.title = inRoomAsGuest ? '仅房主可切换难度' : '';
+    }
 
     // Update slim room HUD cup summary text
     const ruleLabel =
@@ -2077,9 +2210,10 @@ export class HudManager {
     distanceMeters: number,
     _cpCount: number,
     isNewBest: boolean,
-    players: RoomPlayerInfo[]
+    players: RoomPlayerInfo[],
+    difficultyLabel?: string
   ): void {
-    this.finishTitleEl.textContent = 'TIME UP!';
+    this.finishTitleEl.textContent = difficultyLabel ? `TIME UP! · ${difficultyLabel}` : 'TIME UP!';
     this.finishTimeEl.textContent = `${Math.floor(Math.max(0, distanceMeters)).toLocaleString('en-US')} m`;
     this.finishNewPbEl.textContent = 'NEW BEST DISTANCE!';
     this.finishNewPbEl.classList.toggle('hidden', !isNewBest);

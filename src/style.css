@@ -171,6 +171,7 @@ body {
 .room-panel.collapsed .name-row,
 .room-panel.collapsed .color-row,
 .room-panel.collapsed .track-row,
+.room-panel.collapsed .endless-diff-row,
 .room-panel.collapsed .backup-strip,
 .room-panel.collapsed .room-actions,
 .room-panel.collapsed .room-active {
@@ -234,6 +235,69 @@ body {
 .track-row select option {
   background: #0f172a;
   color: #f8fafc;
+}
+
+.endless-diff-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.endless-diff-label {
+  flex-shrink: 0;
+}
+
+.endless-diff-pills {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.endless-diff-btn {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.endless-diff-btn:hover:not(:disabled) {
+  background: rgba(30, 41, 59, 0.88);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #f8fafc;
+}
+
+.endless-diff-btn.selected[data-diff='easy'] {
+  background: rgba(34, 197, 94, 0.22);
+  border-color: rgba(74, 222, 128, 0.68);
+  color: #86efac;
+  box-shadow: 0 0 10px rgba(34, 197, 94, 0.22);
+}
+
+.endless-diff-btn.selected[data-diff='normal'] {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #7dd3fc;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.24);
+}
+
+.endless-diff-btn.selected[data-diff='hard'] {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: rgba(251, 113, 133, 0.75);
+  color: #fda4af;
+  box-shadow: 0 0 10px rgba(244, 63, 94, 0.24);
+}
+
+.endless-diff-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
 }
 
 .color-row {
@@ -2589,6 +2653,36 @@ kbd {
 .backup-pill.slower {
   color: #cbd5e1;
   background: rgba(100, 116, 139, 0.2);
+}
+
+.backup-track-item.is-endless-summary {
+  cursor: default;
+}
+
+.backup-track-item.is-endless-summary .backup-track-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.backup-pill.endless-easy {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.34);
+}
+
+.backup-pill.endless-normal {
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.15);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+}
+
+.backup-pill.endless-hard {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.15);
+  border: 1px solid rgba(251, 113, 133, 0.36);
 }
 
 .backup-check-grid {

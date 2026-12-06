@@ -4,6 +4,9 @@ import {
   CupRoundPlayerResult,
   CupState,
   DEFAULT_CUP_CONFIG,
+  DEFAULT_ENDLESS_DIFFICULTY,
+  EndlessDifficultyId,
+  isValidEndlessDifficulty,
   NetPlayerState,
   RoomPlayerInfo,
   sanitizeCupConfig,
@@ -71,7 +74,7 @@ const PEER_OPTIONS: PeerJSOption = {
 type CtrlMessage =
   | { type: 'hello'; name: string; slot?: number; color?: string }
   | { type: 'roster'; players: RoomPlayerInfo[]; hostId: string }
-  | { type: 'countdown'; startAtEpoch: number; endlessSeed?: number }
+  | { type: 'countdown'; startAtEpoch: number; endlessSeed?: number; endlessDifficulty?: EndlessDifficultyId }
   | { type: 'finish'; id: string; finishTimeMs: number }
   | { type: 'endless_eliminated'; id: string; distanceMeters: number; cpCount: number }
   | { type: 'cup_config'; config: CupConfig }
@@ -89,7 +92,7 @@ type CtrlMessage =
       nextTrackName?: string | null;
     }
   | { type: 'cup_reset'; config: CupConfig }
-  | { type: 'track_select'; trackId: TrackId; endlessSeed?: number }
+  | { type: 'track_select'; trackId: TrackId; endlessSeed?: number; endlessDifficulty?: EndlessDifficultyId }
   | { type: 'hb'; t: number }
   | { type: 'room_full' };
 
@@ -97,9 +100,9 @@ export interface NetworkCallbacks {
   onStatusChange: (status: string, connected: boolean) => void;
   onRosterChange: (players: RoomPlayerInfo[], localId: string, isHost: boolean, roomCode: string | null) => void;
   onRemoteState: (state: NetPlayerState) => void;
-  onCountdownTrigger: (delayMs: number, endlessSeed?: number) => void;
+  onCountdownTrigger: (delayMs: number, endlessSeed?: number, endlessDifficulty?: EndlessDifficultyId) => void;
   onFinishUpdate: (players: RoomPlayerInfo[]) => void;
-  onTrackChange: (trackId: TrackId, endlessSeed?: number) => void;
+  onTrackChange: (trackId: TrackId, endlessSeed?: number, endlessDifficulty?: EndlessDifficultyId) => void;
   onEndlessUpdate: (players: RoomPlayerInfo[]) => void;
   onCupStateChange: (state: CupState) => void;
   onCupRoundStart: (round: number, config: CupConfig, delayMs: number, trackId?: TrackId) => void;
@@ -117,6 +120,7 @@ export class NetworkManager {
   private localCustomColor: string | null = null;
   private currentTrackId: TrackId = DEFAULT_TRACK_ID;
   private currentEndlessSeed: number = ((Date.now() ^ 0x9e3779b9) >>> 0);
+  private currentEndlessDifficulty: EndlessDifficultyId = DEFAULT_ENDLESS_DIFFICULTY;
 
   // Full-Mesh direct connections per remote peer (max 3 other peers -> max 6 pairs across 4 players)
   private readonly ctrlConns = new Map<string, DataConnection>();
@@ -230,6 +234,31 @@ export class NetworkManager {
     return this.currentEndlessSeed;
   }
 
+  public getEndlessDifficulty(): EndlessDifficultyId {
+    return this.currentEndlessDifficulty;
+  }
+
+  public setEndlessDifficulty(difficulty: EndlessDifficultyId): void {
+    this.currentEndlessDifficulty = difficulty;
+    if (this.roomCode && this.isHost && this.currentTrackId === ENDLESS_TRACK_ID) {
+      this.currentEndlessSeed = ((Math.random() * 0xffffffff) >>> 0) || 1;
+      this.players.forEach((p) => {
+        p.finishTimeMs = null;
+        p.cpIndex = 0;
+        p.progress = 0;
+        p.endlessDistance = 0;
+        p.endlessEliminated = false;
+      });
+      this.emitRoster();
+      this.broadcastCtrl({
+        type: 'track_select',
+        trackId: ENDLESS_TRACK_ID,
+        endlessSeed: this.currentEndlessSeed,
+        endlessDifficulty: this.currentEndlessDifficulty,
+      });
+    }
+  }
+
   public setTrackId(trackId: TrackId): void {
     this.currentTrackId = trackId;
     if (trackId === ENDLESS_TRACK_ID) {
@@ -248,7 +277,12 @@ export class NetworkManager {
       this.emitRoster();
       this.broadcastCtrl(
         trackId === ENDLESS_TRACK_ID
-          ? { type: 'track_select', trackId, endlessSeed: this.currentEndlessSeed }
+          ? {
+              type: 'track_select',
+              trackId,
+              endlessSeed: this.currentEndlessSeed,
+              endlessDifficulty: this.currentEndlessDifficulty,
+            }
           : { type: 'track_select', trackId }
       );
     }
@@ -589,7 +623,12 @@ export class NetworkManager {
         try {
           conn.send(
             (this.currentTrackId === ENDLESS_TRACK_ID
-              ? { type: 'track_select', trackId: this.currentTrackId, endlessSeed: this.currentEndlessSeed }
+              ? {
+                  type: 'track_select',
+                  trackId: this.currentTrackId,
+                  endlessSeed: this.currentEndlessSeed,
+                  endlessDifficulty: this.currentEndlessDifficulty,
+                }
               : { type: 'track_select', trackId: this.currentTrackId }) satisfies CtrlMessage
           );
           conn.send({ type: 'cup_sync', state: this.getCupState() } satisfies CtrlMessage);
@@ -682,6 +721,9 @@ export class NetworkManager {
         if (typeof msg.endlessSeed === 'number') {
           this.currentEndlessSeed = msg.endlessSeed >>> 0;
         }
+        if (isValidEndlessDifficulty(msg.endlessDifficulty)) {
+          this.currentEndlessDifficulty = msg.endlessDifficulty;
+        }
         // Reset finish times locally for new synchronized race
         this.players.forEach((p) => {
           p.finishTimeMs = null;
@@ -692,7 +734,11 @@ export class NetworkManager {
         });
         this.emitRoster();
         const delay = Math.max(0, msg.startAtEpoch - Date.now());
-        this.callbacks.onCountdownTrigger(delay, msg.endlessSeed);
+        this.callbacks.onCountdownTrigger(
+          delay,
+          msg.endlessSeed,
+          isValidEndlessDifficulty(msg.endlessDifficulty) ? msg.endlessDifficulty : undefined
+        );
         return;
       }
 
@@ -809,6 +855,9 @@ export class NetworkManager {
           if (typeof msg.endlessSeed === 'number') {
             this.currentEndlessSeed = msg.endlessSeed >>> 0;
           }
+          if (isValidEndlessDifficulty(msg.endlessDifficulty)) {
+            this.currentEndlessDifficulty = msg.endlessDifficulty;
+          }
           this.players.forEach((p) => {
             p.finishTimeMs = null;
             p.cpIndex = 0;
@@ -817,7 +866,11 @@ export class NetworkManager {
             p.endlessEliminated = false;
           });
           this.emitRoster();
-          this.callbacks.onTrackChange(msg.trackId, msg.endlessSeed);
+          this.callbacks.onTrackChange(
+            msg.trackId,
+            msg.endlessSeed,
+            isValidEndlessDifficulty(msg.endlessDifficulty) ? msg.endlessDifficulty : undefined
+          );
         }
         return;
       }
@@ -977,9 +1030,11 @@ export class NetworkManager {
   public triggerSyncCountdown(): void {
     if (!this.roomCode || !this.isHost) return;
     let endlessSeed: number | undefined;
+    let endlessDifficulty: EndlessDifficultyId | undefined;
     if (this.currentTrackId === ENDLESS_TRACK_ID) {
       this.currentEndlessSeed = ((Math.random() * 0xffffffff) >>> 0) || 1;
       endlessSeed = this.currentEndlessSeed;
+      endlessDifficulty = this.currentEndlessDifficulty;
     }
     this.players.forEach((p) => {
       p.finishTimeMs = null;
@@ -993,10 +1048,10 @@ export class NetworkManager {
     const startAtEpoch = Date.now() + 260;
     this.broadcastCtrl(
       endlessSeed !== undefined
-        ? { type: 'countdown', startAtEpoch, endlessSeed }
+        ? { type: 'countdown', startAtEpoch, endlessSeed, endlessDifficulty }
         : { type: 'countdown', startAtEpoch }
     );
-    this.callbacks.onCountdownTrigger(260, endlessSeed);
+    this.callbacks.onCountdownTrigger(260, endlessSeed, endlessDifficulty);
   }
 
   public reportEndlessEliminated(distanceMeters: number, cpCount: number): void {
