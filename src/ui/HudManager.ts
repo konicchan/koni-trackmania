@@ -18,9 +18,18 @@ import {
 import { SharedGhostInfo } from '../net/SharedGhost';
 import { ReplayCameraMode } from '../scene/ReplayController';
 import { isValidTrackId, TRACK_PRESETS, TrackId } from '../track/TrackRegistry';
-
-const TUNING_STORAGE_KEY = 'tm_stadium_tuning_v1';
-const COLOR_STORAGE_KEY = 'tm_stadium_car_color_v1';
+import {
+  COLOR_STORAGE_KEY,
+  ExportBackupOptions,
+  ImportBackupOptions,
+  ImportBackupResult,
+  ImportStrategy,
+  LocalSaveSummary,
+  parseAndValidateBackup,
+  PLAYER_NAME_STORAGE_KEY,
+  SaveBackupV1,
+  TUNING_STORAGE_KEY,
+} from '../storage/SaveBackup';
 
 export interface HudCallbacks {
   onCreateRoom: () => void;
@@ -51,6 +60,9 @@ export interface HudCallbacks {
   onStartCup: () => void;
   onForceEndCupRound: () => void;
   onResetCup: () => void;
+  onGetBackupSummary: () => LocalSaveSummary;
+  onExportBackup: (options: ExportBackupOptions) => void;
+  onImportBackup: (backup: SaveBackupV1, options: ImportBackupOptions) => ImportBackupResult;
 }
 
 export interface SpectateHudInfo {
@@ -229,6 +241,45 @@ export class HudManager {
   private readonly btnCupPlayAgain = document.getElementById('btn-cup-play-again') as HTMLButtonElement;
   private readonly btnCupBackFree = document.getElementById('btn-cup-back-free') as HTMLButtonElement;
   private readonly btnCupCloseModal = document.getElementById('btn-cup-close-modal') as HTMLButtonElement;
+
+  // JSON Backup Import / Export UI
+  private readonly btnOpenBackup = document.getElementById('btn-open-backup') as HTMLButtonElement;
+  private readonly backupModal = document.getElementById('backup-modal')!;
+  private readonly btnCloseBackup = document.getElementById('btn-close-backup') as HTMLButtonElement;
+  private readonly tabBackupExport = document.getElementById('tab-backup-export') as HTMLButtonElement;
+  private readonly tabBackupImport = document.getElementById('tab-backup-import') as HTMLButtonElement;
+  private readonly backupPaneExport = document.getElementById('backup-pane-export')!;
+  private readonly backupPaneImport = document.getElementById('backup-pane-import')!;
+  private readonly backupExportTracksEl = document.getElementById('backup-export-tracks')!;
+  private readonly btnBackupSelRecorded = document.getElementById('btn-backup-sel-recorded') as HTMLButtonElement;
+  private readonly btnBackupSelAll = document.getElementById('btn-backup-sel-all') as HTMLButtonElement;
+  private readonly chkBackupExpPb = document.getElementById('backup-exp-pb') as HTMLInputElement;
+  private readonly chkBackupExpGhost = document.getElementById('backup-exp-ghost') as HTMLInputElement;
+  private readonly chkBackupExpProfile = document.getElementById('backup-exp-profile') as HTMLInputElement;
+  private readonly backupExpColorChip = document.getElementById('backup-exp-color-chip')!;
+  private readonly backupExportSummaryEl = document.getElementById('backup-export-summary')!;
+  private readonly btnBackupExportCancel = document.getElementById('btn-backup-export-cancel') as HTMLButtonElement;
+  private readonly btnBackupExportRun = document.getElementById('btn-backup-export-run') as HTMLButtonElement;
+  private readonly backupFileInput = document.getElementById('backup-file-input') as HTMLInputElement;
+  private readonly backupDropzone = document.getElementById('backup-dropzone')!;
+  private readonly backupImportErrorEl = document.getElementById('backup-import-error')!;
+  private readonly backupImportPreviewEl = document.getElementById('backup-import-preview')!;
+  private readonly backupImportFilenameEl = document.getElementById('backup-import-filename')!;
+  private readonly backupImportDateEl = document.getElementById('backup-import-date')!;
+  private readonly backupStrategyBtns: HTMLButtonElement[] = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#backup-strategy-group .cup-rule-card')
+  );
+  private readonly backupImportTracksEl = document.getElementById('backup-import-tracks')!;
+  private readonly backupImpProfileWrap = document.getElementById('backup-imp-profile-wrap')!;
+  private readonly chkBackupImpProfile = document.getElementById('backup-imp-profile') as HTMLInputElement;
+  private readonly backupImpProfileDesc = document.getElementById('backup-imp-profile-desc')!;
+  private readonly backupImpColorChip = document.getElementById('backup-imp-color-chip')!;
+  private readonly btnBackupReselect = document.getElementById('btn-backup-reselect') as HTMLButtonElement;
+  private readonly btnBackupImportRun = document.getElementById('btn-backup-import-run') as HTMLButtonElement;
+
+  private pendingImportBackup: SaveBackupV1 | null = null;
+  private pendingImportStrategy: ImportStrategy = 'merge_faster';
+  private backupSummaryCache: LocalSaveSummary | null = null;
 
   private splitHideTimer: number | null = null;
   private isHostCache = false;
@@ -442,8 +493,25 @@ export class HudManager {
       this.btnMute.textContent = muted ? '🔇 静音' : '🔊 音效';
     });
 
+    // Load persisted driver name on boot
+    try {
+      const savedName = localStorage.getItem(PLAYER_NAME_STORAGE_KEY);
+      if (savedName && savedName.trim().length > 0) {
+        this.playerNameInput.value = savedName.trim().slice(0, 12);
+      }
+    } catch {
+      // ignore
+    }
+
     this.playerNameInput.addEventListener('change', () => {
-      callbacks.onNameChange(this.playerNameInput.value);
+      const clean = this.playerNameInput.value.trim().slice(0, 12) || 'Racer';
+      this.playerNameInput.value = clean;
+      try {
+        localStorage.setItem(PLAYER_NAME_STORAGE_KEY, clean);
+      } catch {
+        // ignore
+      }
+      callbacks.onNameChange(clean);
       this.playerNameInput.blur();
     });
 
@@ -550,18 +618,6 @@ export class HudManager {
       return { ...DEFAULT_TUNING };
     };
 
-    const syncTuningUi = (t: VehicleTuning) => {
-      this.currentTuning = { ...t };
-      this.sliderSteer.value = t.steeringSensitivity.toFixed(2);
-      this.sliderDrift.value = t.driftGrip.toFixed(2);
-      this.sliderSpeed.value = t.topSpeed.toFixed(2);
-      this.sliderGravity.value = t.gravityScale.toFixed(2);
-      this.valSteer.textContent = `${t.steeringSensitivity.toFixed(2)}x`;
-      this.valDrift.textContent = `${t.driftGrip.toFixed(2)}x`;
-      this.valSpeed.textContent = `${t.topSpeed.toFixed(2)}x`;
-      this.valGravity.textContent = `${t.gravityScale.toFixed(2)}x`;
-    };
-
     const applyAndSaveTuning = () => {
       const next: VehicleTuning = {
         steeringSensitivity: parseFloat(this.sliderSteer.value),
@@ -569,7 +625,7 @@ export class HudManager {
         topSpeed: parseFloat(this.sliderSpeed.value),
         gravityScale: parseFloat(this.sliderGravity.value),
       };
-      syncTuningUi(next);
+      this.syncTuningUi(next);
       try {
         localStorage.setItem(TUNING_STORAGE_KEY, JSON.stringify(next));
       } catch {
@@ -589,7 +645,7 @@ export class HudManager {
 
     this.btnTuningReset.addEventListener('click', () => {
       blurBtn(this.btnTuningReset);
-      syncTuningUi(DEFAULT_TUNING);
+      this.syncTuningUi(DEFAULT_TUNING);
       try {
         localStorage.setItem(TUNING_STORAGE_KEY, JSON.stringify(DEFAULT_TUNING));
       } catch {
@@ -600,7 +656,7 @@ export class HudManager {
 
     // Initialize saved tuning on load
     const initialTuning = loadSavedTuning();
-    syncTuningUi(initialTuning);
+    this.syncTuningUi(initialTuning);
     callbacks.onTuningChange(initialTuning);
 
     // ==================== Custom Cup Config Bindings (Scheme B Setup Modal) ====================
@@ -769,6 +825,438 @@ export class HudManager {
       blurBtn(this.btnCupCloseModal);
       this.hideCupModal();
     });
+
+    // ==================== JSON Save Backup Import / Export Bindings ====================
+    const closeBackupModal = () => {
+      this.backupModal.classList.add('hidden');
+    };
+
+    const switchBackupTab = (tab: 'export' | 'import') => {
+      const isExp = tab === 'export';
+      this.tabBackupExport.classList.toggle('active', isExp);
+      this.tabBackupExport.setAttribute('aria-selected', String(isExp));
+      this.tabBackupImport.classList.toggle('active', !isExp);
+      this.tabBackupImport.setAttribute('aria-selected', String(!isExp));
+      this.backupPaneExport.classList.toggle('hidden', !isExp);
+      this.backupPaneImport.classList.toggle('hidden', isExp);
+    };
+
+    const updateExportSummaryText = () => {
+      const summary = this.backupSummaryCache;
+      if (!summary) return;
+      const checkedTrackIds = this.getCheckedTrackIds(this.backupExportTracksEl);
+      const incPb = this.chkBackupExpPb.checked;
+      const incGhost = this.chkBackupExpGhost.checked;
+      const incProfile = this.chkBackupExpProfile.checked;
+
+      let ghostCount = 0;
+      let estBytes = incProfile ? 420 : 120;
+      for (const t of summary.tracks) {
+        if (!checkedTrackIds.includes(t.trackId)) continue;
+        if (incPb && t.pbTimeMs !== null) estBytes += 90;
+        if (incGhost && t.hasGhost) {
+          ghostCount++;
+          estBytes += t.ghostBytes;
+        }
+      }
+
+      const parts: string[] = [];
+      if (checkedTrackIds.length > 0 && (incPb || incGhost)) {
+        parts.push(`${checkedTrackIds.length} 条赛道`);
+        if (incGhost) parts.push(`${ghostCount} 份幽灵录像`);
+      }
+      if (incProfile) parts.push('涂装与调参');
+
+      if (parts.length === 0) {
+        this.backupExportSummaryEl.textContent = '请至少勾选一项要导出的内容';
+        this.btnBackupExportRun.disabled = true;
+      } else {
+        const sizeStr = estBytes >= 1024 ? `~${(estBytes / 1024).toFixed(1)} KB` : `~${estBytes} B`;
+        this.backupExportSummaryEl.textContent = `将导出：${parts.join(' · ')}（预计 ${sizeStr}）`;
+        this.btnBackupExportRun.disabled = false;
+      }
+    };
+
+    const renderExportPane = () => {
+      const summary = callbacks.onGetBackupSummary();
+      this.backupSummaryCache = summary;
+
+      this.backupExportTracksEl.innerHTML = '';
+      for (const t of summary.tracks) {
+        const hasAny = t.pbTimeMs !== null || t.hasGhost;
+        const label = document.createElement('label');
+        label.className = `backup-track-item${hasAny ? '' : ' is-empty'}`;
+
+        const left = document.createElement('div');
+        left.className = 'backup-track-left';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.dataset.trackId = t.trackId;
+        chk.checked = hasAny;
+        chk.disabled = !hasAny;
+        chk.addEventListener('change', updateExportSummaryText);
+        const name = document.createElement('span');
+        name.className = 'backup-track-name';
+        name.textContent = t.name;
+        left.append(chk, name);
+
+        const badges = document.createElement('div');
+        badges.className = 'backup-track-badges';
+        if (t.pbTimeMs !== null) {
+          const pbPill = document.createElement('span');
+          pbPill.className = 'backup-pill pb';
+          pbPill.textContent = formatTimeMs(t.pbTimeMs);
+          badges.appendChild(pbPill);
+        }
+        if (t.hasGhost) {
+          const gPill = document.createElement('span');
+          gPill.className = 'backup-pill ghost';
+          gPill.textContent = t.hasInputs ? '幽灵·含按键' : '幽灵';
+          badges.appendChild(gPill);
+        }
+        if (!hasAny) {
+          const emptyPill = document.createElement('span');
+          emptyPill.className = 'backup-pill empty-note';
+          emptyPill.textContent = '暂无记录';
+          badges.appendChild(emptyPill);
+        }
+
+        label.append(left, badges);
+        this.backupExportTracksEl.appendChild(label);
+      }
+
+      this.backupExpColorChip.style.background = summary.profile.carColor;
+      updateExportSummaryText();
+    };
+
+    const renderImportTracks = () => {
+      const backup = this.pendingImportBackup;
+      const summary = this.backupSummaryCache ?? callbacks.onGetBackupSummary();
+      if (!backup) return;
+
+      const localMap = new Map(summary.tracks.map((t) => [t.trackId, t]));
+      this.backupImportTracksEl.innerHTML = '';
+
+      let anyCheckable = false;
+      for (const preset of TRACK_PRESETS) {
+        const entry = backup.tracks[preset.id];
+        if (!entry) continue;
+        anyCheckable = true;
+
+        const local = localMap.get(preset.id);
+        const localPb = local?.pbTimeMs ?? null;
+        const incomingPb = entry.pbTimeMs ?? entry.pbGhost?.totalTimeMs ?? null;
+
+        const label = document.createElement('label');
+        label.className = 'backup-track-item';
+
+        const left = document.createElement('div');
+        left.className = 'backup-track-left';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.dataset.trackId = preset.id;
+        chk.checked = true;
+        const name = document.createElement('span');
+        name.className = 'backup-track-name';
+        name.textContent = preset.name;
+        left.append(chk, name);
+
+        const badges = document.createElement('div');
+        badges.className = 'backup-track-badges is-import';
+        if (incomingPb !== null) {
+          const pbPill = document.createElement('span');
+          pbPill.className = 'backup-pill pb';
+          pbPill.textContent = formatTimeMs(incomingPb);
+          badges.appendChild(pbPill);
+        }
+        if (entry.pbGhost) {
+          const gPill = document.createElement('span');
+          gPill.className = 'backup-pill ghost';
+          gPill.textContent = entry.pbGhost.inputsB64 ? '幽灵·含按键' : '幽灵';
+          badges.appendChild(gPill);
+        }
+
+        const cmpPill = document.createElement('span');
+        if (localPb === null) {
+          cmpPill.className = 'backup-pill better';
+          cmpPill.textContent = '✨ 新记录';
+        } else if (incomingPb !== null && incomingPb < localPb) {
+          cmpPill.className = 'backup-pill better';
+          cmpPill.textContent = `⚡ 更优 (原 ${formatTimeMs(localPb)})`;
+        } else if (
+          incomingPb !== null &&
+          Math.abs(incomingPb - localPb) < 1 &&
+          !local?.hasGhost &&
+          entry.pbGhost
+        ) {
+          cmpPill.className = 'backup-pill better';
+          cmpPill.textContent = '补充幽灵录像';
+        } else if (this.pendingImportStrategy === 'overwrite') {
+          cmpPill.className = 'backup-pill';
+          cmpPill.textContent = `将覆盖 (${formatTimeMs(localPb)})`;
+        } else {
+          cmpPill.className = 'backup-pill slower';
+          cmpPill.textContent = `本地更快 (${formatTimeMs(localPb)})`;
+        }
+        badges.appendChild(cmpPill);
+
+        label.append(left, badges);
+        this.backupImportTracksEl.appendChild(label);
+      }
+
+      if (!anyCheckable) {
+        const empty = document.createElement('div');
+        empty.className = 'backup-check-desc';
+        empty.textContent = '此备份文件仅包含涂装与调参预设（无赛道记录）';
+        this.backupImportTracksEl.appendChild(empty);
+      }
+    };
+
+    const resetImportPane = () => {
+      this.pendingImportBackup = null;
+      this.backupFileInput.value = '';
+      this.backupImportErrorEl.classList.add('hidden');
+      this.backupImportPreviewEl.classList.add('hidden');
+      this.backupDropzone.classList.remove('hidden');
+    };
+
+    const handleBackupFile = async (file: File) => {
+      this.backupImportErrorEl.classList.add('hidden');
+      let text = '';
+      try {
+        text = await file.text();
+      } catch {
+        this.backupImportErrorEl.textContent = '读取文件失败，请重试';
+        this.backupImportErrorEl.classList.remove('hidden');
+        return;
+      }
+
+      const parsed = parseAndValidateBackup(text);
+      if (!parsed.ok) {
+        this.backupImportErrorEl.textContent = parsed.error;
+        this.backupImportErrorEl.classList.remove('hidden');
+        return;
+      }
+
+      this.pendingImportBackup = parsed.backup;
+      this.backupSummaryCache = callbacks.onGetBackupSummary();
+      this.backupImportFilenameEl.textContent = file.name;
+      const d = new Date(parsed.backup.exportedAt);
+      this.backupImportDateEl.textContent = Number.isNaN(d.getTime())
+        ? ''
+        : `备份于 ${d.toLocaleString('zh-CN', { hour12: false })}`;
+
+      renderImportTracks();
+
+      const prof = parsed.backup.profile;
+      if (prof) {
+        this.backupImpProfileWrap.classList.remove('hidden');
+        this.chkBackupImpProfile.checked = true;
+        this.backupImpColorChip.style.background = prof.carColor ?? '#FFE600';
+        const parts: string[] = [];
+        if (prof.playerName) parts.push(`车手 ${prof.playerName}`);
+        if (prof.carColor) parts.push(`涂装 ${prof.carColor}`);
+        if (prof.tuning) {
+          const t = prof.tuning;
+          parts.push(`转向${t.steeringSensitivity.toFixed(2)}x 漂移${t.driftGrip.toFixed(2)}x 极速${t.topSpeed.toFixed(2)}x 重力${t.gravityScale.toFixed(2)}x`);
+        }
+        this.backupImpProfileDesc.textContent = parts.join(' · ') || '包含 HUD 偏好设置';
+      } else {
+        this.backupImpProfileWrap.classList.add('hidden');
+        this.chkBackupImpProfile.checked = false;
+      }
+
+      this.backupDropzone.classList.add('hidden');
+      this.backupImportPreviewEl.classList.remove('hidden');
+    };
+
+    this.btnOpenBackup.addEventListener('click', () => {
+      blurBtn(this.btnOpenBackup);
+      renderExportPane();
+      resetImportPane();
+      switchBackupTab('export');
+      this.backupModal.classList.remove('hidden');
+    });
+
+    this.btnCloseBackup.addEventListener('click', () => {
+      blurBtn(this.btnCloseBackup);
+      closeBackupModal();
+    });
+    this.btnBackupExportCancel.addEventListener('click', () => {
+      blurBtn(this.btnBackupExportCancel);
+      closeBackupModal();
+    });
+    this.backupModal.addEventListener('click', (e) => {
+      if (e.target === this.backupModal) {
+        closeBackupModal();
+      }
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !this.backupModal.classList.contains('hidden')) {
+        closeBackupModal();
+      }
+    });
+
+    this.tabBackupExport.addEventListener('click', () => {
+      blurBtn(this.tabBackupExport);
+      renderExportPane();
+      switchBackupTab('export');
+    });
+    this.tabBackupImport.addEventListener('click', () => {
+      blurBtn(this.tabBackupImport);
+      switchBackupTab('import');
+    });
+
+    const setExportTracksChecked = (mode: 'recorded' | 'toggle_all') => {
+      const summary = this.backupSummaryCache;
+      const inputs = Array.from(
+        this.backupExportTracksEl.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+      );
+      const enabledInputs = inputs.filter((chk) => !chk.disabled);
+      const allCurrentlyChecked = enabledInputs.length > 0 && enabledInputs.every((chk) => chk.checked);
+
+      inputs.forEach((chk) => {
+        if (chk.disabled) {
+          chk.checked = false;
+          return;
+        }
+        if (mode === 'toggle_all') {
+          chk.checked = !allCurrentlyChecked;
+        } else {
+          const item = summary?.tracks.find((t) => t.trackId === chk.dataset.trackId);
+          chk.checked = Boolean(item && (item.pbTimeMs !== null || item.hasGhost));
+        }
+      });
+      updateExportSummaryText();
+    };
+
+    this.btnBackupSelRecorded.addEventListener('click', () => {
+      blurBtn(this.btnBackupSelRecorded);
+      setExportTracksChecked('recorded');
+    });
+    this.btnBackupSelAll.addEventListener('click', () => {
+      blurBtn(this.btnBackupSelAll);
+      setExportTracksChecked('toggle_all');
+    });
+    this.chkBackupExpPb.addEventListener('change', updateExportSummaryText);
+    this.chkBackupExpGhost.addEventListener('change', updateExportSummaryText);
+    this.chkBackupExpProfile.addEventListener('change', updateExportSummaryText);
+
+    this.btnBackupExportRun.addEventListener('click', () => {
+      blurBtn(this.btnBackupExportRun);
+      const trackIds = this.getCheckedTrackIds(this.backupExportTracksEl);
+      callbacks.onExportBackup({
+        trackIds,
+        includePbTime: this.chkBackupExpPb.checked,
+        includePbGhost: this.chkBackupExpGhost.checked,
+        includeProfile: this.chkBackupExpProfile.checked,
+      });
+      closeBackupModal();
+    });
+
+    this.backupDropzone.addEventListener('click', () => {
+      this.backupFileInput.click();
+    });
+    this.backupDropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.backupFileInput.click();
+      }
+    });
+    this.backupDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      this.backupDropzone.classList.add('dragover');
+    });
+    this.backupDropzone.addEventListener('dragleave', () => {
+      this.backupDropzone.classList.remove('dragover');
+    });
+    this.backupDropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.backupDropzone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        void handleBackupFile(file);
+      }
+    });
+    this.backupFileInput.addEventListener('change', () => {
+      const file = this.backupFileInput.files?.[0];
+      if (file) {
+        void handleBackupFile(file);
+      }
+    });
+
+    for (const btn of this.backupStrategyBtns) {
+      btn.addEventListener('click', () => {
+        blurBtn(btn);
+        const strat = (btn.dataset.strategy as ImportStrategy) || 'merge_faster';
+        this.pendingImportStrategy = strat;
+        for (const b of this.backupStrategyBtns) {
+          b.classList.toggle('selected', b.dataset.strategy === strat);
+        }
+        renderImportTracks();
+      });
+    }
+
+    this.btnBackupReselect.addEventListener('click', () => {
+      blurBtn(this.btnBackupReselect);
+      resetImportPane();
+    });
+
+    this.btnBackupImportRun.addEventListener('click', () => {
+      blurBtn(this.btnBackupImportRun);
+      if (!this.pendingImportBackup) return;
+      const trackIds = this.getCheckedTrackIds(this.backupImportTracksEl);
+      const includeProfile =
+        !this.backupImpProfileWrap.classList.contains('hidden') && this.chkBackupImpProfile.checked;
+      callbacks.onImportBackup(this.pendingImportBackup, {
+        trackIds,
+        includeProfile,
+        strategy: this.pendingImportStrategy,
+      });
+      closeBackupModal();
+    });
+  }
+
+  private getCheckedTrackIds(container: HTMLElement): TrackId[] {
+    const out: TrackId[] = [];
+    const inputs = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked');
+    inputs.forEach((chk) => {
+      const id = chk.dataset.trackId;
+      if (isValidTrackId(id)) {
+        out.push(id);
+      }
+    });
+    return out;
+  }
+
+  private syncTuningUi(t: VehicleTuning): void {
+    this.currentTuning = { ...t };
+    this.sliderSteer.value = t.steeringSensitivity.toFixed(2);
+    this.sliderDrift.value = t.driftGrip.toFixed(2);
+    this.sliderSpeed.value = t.topSpeed.toFixed(2);
+    this.sliderGravity.value = t.gravityScale.toFixed(2);
+    this.valSteer.textContent = `${t.steeringSensitivity.toFixed(2)}x`;
+    this.valDrift.textContent = `${t.driftGrip.toFixed(2)}x`;
+    this.valSpeed.textContent = `${t.topSpeed.toFixed(2)}x`;
+    this.valGravity.textContent = `${t.gravityScale.toFixed(2)}x`;
+  }
+
+  public setBackupSummaryCount(_summary: LocalSaveSummary): void {
+    // Kept as no-op for caller compatibility; backup count badge was removed from top-left strip.
+  }
+
+  public applyExternalColor(hexColor: string): void {
+    const normalized = /^#[0-9a-fA-F]{6}$/.test(hexColor) ? hexColor.toUpperCase() : SLOT_COLORS[0];
+    this.setSelectedColor(normalized);
+  }
+
+  public applyExternalTuning(t: VehicleTuning): void {
+    this.syncTuningUi(t);
+  }
+
+  public applyExternalPlayerName(name: string): void {
+    const clean = name.trim().slice(0, 12) || 'Racer';
+    this.playerNameInput.value = clean;
   }
 
   public setRoomCodeInput(code: string): void {

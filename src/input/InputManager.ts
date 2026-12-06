@@ -27,9 +27,14 @@ export class InputManager {
 
   private isTypingInInput(): boolean {
     const active = document.activeElement;
-    if (!active) return false;
-    const tag = active.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active as HTMLElement).isContentEditable;
+    if (active) {
+      const tag = active.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active as HTMLElement).isContentEditable) {
+        return true;
+      }
+    }
+    const backupModal = document.getElementById('backup-modal');
+    return Boolean(backupModal && !backupModal.classList.contains('hidden'));
   }
 
   private triggerFirstInteraction(): void {

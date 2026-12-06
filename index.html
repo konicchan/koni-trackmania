@@ -42,6 +42,18 @@
           <select id="track-select" aria-label="选择赛道"></select>
         </div>
 
+        <div class="backup-strip" id="backup-strip">
+          <span class="backup-strip-title">💾 存档备份</span>
+          <button
+            id="btn-open-backup"
+            class="btn-backup-trigger"
+            type="button"
+            title="导出或导入 PB 成绩、幽灵录像与涂装调参备份"
+          >
+            导入 / 导出
+          </button>
+        </div>
+
         <div class="room-actions" id="room-lobby-controls">
           <button id="btn-create-room" class="btn btn-primary" type="button">创建房间</button>
           <div class="join-group">
@@ -506,6 +518,142 @@
               </svg>
               <span>再来一届</span>
             </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- JSON Save Backup Import / Export Modal -->
+      <div class="finish-modal hidden" id="backup-modal">
+        <div class="cup-setup-card backup-card">
+          <div class="cup-setup-header">
+            <div class="cup-setup-title-group">
+              <div class="cup-setup-icon-box backup-icon-box">
+                <svg class="cup-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+                  <polyline points="17 21 17 13 7 13 7 21"/>
+                  <polyline points="7 3 7 8 15 8"/>
+                </svg>
+              </div>
+              <div>
+                <div class="cup-setup-title-row">
+                  <h2 class="cup-setup-title">存档备份与恢复</h2>
+                </div>
+                <p class="cup-setup-sub">支持按赛道导出，跨浏览器零丢失</p>
+              </div>
+            </div>
+            <button id="btn-close-backup" class="cup-close-circle" type="button" aria-label="关闭">✕</button>
+          </div>
+
+          <div class="backup-tabs" role="tablist">
+            <button id="tab-backup-export" class="backup-tab active" type="button" role="tab" aria-selected="true">
+              📤 导出备份
+            </button>
+            <button id="tab-backup-import" class="backup-tab" type="button" role="tab" aria-selected="false">
+              📥 导入恢复
+            </button>
+          </div>
+
+          <!-- Export Pane -->
+          <div class="backup-pane" id="backup-pane-export">
+            <div class="cup-setup-block">
+              <div class="cup-setup-label-row">
+                <span>选择要导出的赛道</span>
+                <div class="cup-preset-group">
+                  <button type="button" class="cup-preset-btn" id="btn-backup-sel-recorded">仅选有记录</button>
+                  <button type="button" class="cup-preset-btn" id="btn-backup-sel-all" title="点击切换全选 / 取消全选">全选</button>
+                </div>
+              </div>
+              <div class="backup-track-list" id="backup-export-tracks"></div>
+            </div>
+
+            <div class="cup-setup-block">
+              <div class="cup-setup-label-row">
+                <span>选择导出内容</span>
+              </div>
+              <div class="backup-check-grid">
+                <label class="backup-check-card">
+                  <input id="backup-exp-pb" type="checkbox" checked />
+                  <div class="backup-check-title">PB 成绩与分段</div>
+                </label>
+                <label class="backup-check-card">
+                  <input id="backup-exp-ghost" type="checkbox" checked />
+                  <div class="backup-check-title">PB 幽灵录像</div>
+                </label>
+                <label class="backup-check-card backup-check-wide">
+                  <input id="backup-exp-profile" type="checkbox" checked />
+                  <div class="backup-profile-preview">
+                    <div class="backup-check-title">涂装与调参预设（含车手昵称与 HUD 偏好）</div>
+                    <span class="backup-color-chip" id="backup-exp-color-chip" style="background:#FFE600"></span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="backup-summary-bar" id="backup-export-summary">已选 0 条赛道</div>
+
+            <div class="cup-setup-footer">
+              <button id="btn-backup-export-cancel" class="btn btn-secondary" type="button">关闭</button>
+              <button id="btn-backup-export-run" class="btn btn-sky-cta" type="button">📤 导出 JSON 备份</button>
+            </div>
+          </div>
+
+          <!-- Import Pane -->
+          <div class="backup-pane hidden" id="backup-pane-import">
+            <input id="backup-file-input" type="file" accept=".json,application/json" class="hidden" />
+
+            <div class="backup-dropzone" id="backup-dropzone" tabindex="0" role="button" aria-label="选择或拖拽 JSON 备份文件">
+              <div class="backup-drop-icon">📂</div>
+              <div class="backup-drop-title">点击选择或拖拽 `.json` 备份文件到此</div>
+              <div class="backup-drop-sub">仅在本地浏览器解析校验，不会上传至任何服务器</div>
+            </div>
+
+            <div class="backup-error hidden" id="backup-import-error"></div>
+
+            <div class="backup-import-preview hidden" id="backup-import-preview">
+              <div class="backup-file-meta">
+                <span class="backup-file-name" id="backup-import-filename">backup.json</span>
+                <span class="backup-file-date" id="backup-import-date"></span>
+              </div>
+
+              <div class="cup-setup-block">
+                <div class="cup-setup-label-row">
+                  <span>冲突处理策略</span>
+                </div>
+                <div class="backup-strategy-grid" id="backup-strategy-group">
+                  <button type="button" class="cup-rule-card selected" data-strategy="merge_faster">
+                    <span class="cup-rule-name">智能合并（推荐）</span>
+                    <span class="cup-rule-desc">仅当备份更快或本地无记录时更新</span>
+                  </button>
+                  <button type="button" class="cup-rule-card" data-strategy="overwrite">
+                    <span class="cup-rule-name">强制覆盖</span>
+                    <span class="cup-rule-desc">用备份数据直接替换勾选的本地项</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="cup-setup-block">
+                <div class="cup-setup-label-row">
+                  <span>备份内包含的赛道记录</span>
+                </div>
+                <div class="backup-track-list" id="backup-import-tracks"></div>
+              </div>
+
+              <label class="backup-check-card backup-check-wide hidden" id="backup-imp-profile-wrap">
+                <input id="backup-imp-profile" type="checkbox" checked />
+                <div class="backup-profile-preview">
+                  <div>
+                    <div class="backup-check-title">恢复涂装与调参预设</div>
+                    <div class="backup-check-desc" id="backup-imp-profile-desc"></div>
+                  </div>
+                  <span class="backup-color-chip" id="backup-imp-color-chip" style="background:#FFE600"></span>
+                </div>
+              </label>
+
+              <div class="cup-setup-footer">
+                <button id="btn-backup-reselect" class="btn btn-secondary" type="button">重新选文件</button>
+                <button id="btn-backup-import-run" class="btn btn-gold" type="button">📥 确认导入存档</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>

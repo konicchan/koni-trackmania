@@ -21,6 +21,22 @@ import { decodeSharedGhost, encodeSharedGhost } from './net/GhostShareCodec';
 import { formatTimeMs, HudManager } from './ui/HudManager';
 import { MinimapRenderer, MinimapRival } from './ui/MinimapRenderer';
 import {
+  applySaveBackup,
+  buildBackupFilename,
+  buildSaveBackup,
+  ExportBackupOptions,
+  getPbSplitsStorageKey,
+  getPbTimeStorageKey,
+  ImportBackupOptions,
+  ImportBackupResult,
+  INPUT_OVERLAY_ENABLED_KEY,
+  inspectLocalSaveSummary,
+  MINIMAP_ENABLED_KEY,
+  PB_GHOST_ENABLED_KEY,
+  SaveBackupV1,
+  TRACK_STORAGE_KEY,
+} from './storage/SaveBackup';
+import {
   CupState,
   DEFAULT_CUP_CONFIG,
   packInputMask,
@@ -30,13 +46,6 @@ import {
   STATE_FLAG_BRAKING,
   STATE_FLAG_DRIFTING,
 } from './types';
-
-const PB_TIME_KEY = 'tm_stadium_pb_ms';
-const PB_SPLITS_KEY = 'tm_stadium_pb_splits';
-const TRACK_STORAGE_KEY = 'tm_stadium_track_id_v1';
-const PB_GHOST_ENABLED_KEY = 'tm_stadium_pb_ghost_enabled_v1';
-const INPUT_OVERLAY_ENABLED_KEY = 'tm_stadium_input_overlay_v1';
-const MINIMAP_ENABLED_KEY = 'tm_stadium_minimap_enabled_v1';
 
 interface PracticeSnapshot {
   physics: VehiclePhysicsSnapshot;
@@ -373,16 +382,21 @@ class GameApp {
       onStartCup: () => this.network.startCup(),
       onForceEndCupRound: () => this.network.forceEndCupRound(),
       onResetCup: () => this.network.resetCup(),
+      onGetBackupSummary: () => this.getBackupSummary(),
+      onExportBackup: (options) => this.exportBackupFile(options),
+      onImportBackup: (backup, options) => this.importBackupData(backup, options),
     });
     this.hud.setPersonalBest(this.pbTimeMs);
     this.hud.setPbGhostEnabled(this.pbGhostEnabled);
     this.hud.setInputOverlayEnabled(this.inputOverlayEnabled);
     this.hud.setCanShareGhost(this.pbGhost.hasRecording());
+    this.hud.setBackupSummaryCount(this.getBackupSummary());
     this.hud.setCameraLabel(this.camController.mode);
     this.hud.setSelectedTrack(initialTrackId);
     this.network.setTrackId(initialTrackId);
 
-    // Apply persisted car color once both HUD and NetworkManager are constructed
+    // Apply persisted driver name & car color once both HUD and NetworkManager are constructed
+    this.network.setLocalName(this.hud.getLocalPlayerName());
     const initialColor = this.hud.getSelectedColor();
     this.localColor = initialColor;
     this.carMesh.setAccentColor(initialColor);
@@ -488,11 +502,116 @@ class GameApp {
   }
 
   private getPbTimeKey(trackId: TrackId): string {
-    return trackId === DEFAULT_TRACK_ID ? PB_TIME_KEY : `${PB_TIME_KEY}_${trackId}`;
+    return getPbTimeStorageKey(trackId);
   }
 
   private getPbSplitsKey(trackId: TrackId): string {
-    return trackId === DEFAULT_TRACK_ID ? PB_SPLITS_KEY : `${PB_SPLITS_KEY}_${trackId}`;
+    return getPbSplitsStorageKey(trackId);
+  }
+
+  private getBackupSummary() {
+    return inspectLocalSaveSummary({
+      playerName: this.hud.getLocalPlayerName(),
+      carColor: this.localColor,
+      tuning: this.physics.getTuning(),
+    });
+  }
+
+  private exportBackupFile(options: ExportBackupOptions): void {
+    const payload = buildSaveBackup({
+      ...options,
+      fallbackPlayerName: this.hud.getLocalPlayerName(),
+      fallbackCarColor: this.localColor,
+      fallbackTuning: this.physics.getTuning(),
+    });
+
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const filename = buildBackupFilename();
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+    const trackCount = Object.keys(payload.tracks).length;
+    const sizeKb = (json.length / 1024).toFixed(1);
+    const btnOpen = document.getElementById('btn-open-backup');
+    if (btnOpen) {
+      btnOpen.dataset.lastExportFilename = filename;
+      btnOpen.dataset.lastExportTrackCount = String(trackCount);
+    }
+    this.hud.showPracticeToast(`已导出备份 ${filename} (${sizeKb} KB)`, 'save');
+    this.sound.playPracticeCue('save');
+  }
+
+  private importBackupData(backup: SaveBackupV1, options: ImportBackupOptions): ImportBackupResult {
+    if (this.replayController.active) {
+      this.exitReplayMode();
+    }
+
+    const res = applySaveBackup(backup, options);
+
+    // Hot-reload current track PB & Ghost immediately
+    this.loadTrackPbFromStorage(this.track.id);
+    this.pbGhost.setTrack(this.track.id);
+    this.hud.setPersonalBest(this.pbTimeMs);
+    this.hud.setCanShareGhost(this.pbGhost.hasRecording());
+
+    // Hot-reload profile (livery, tuning, driver name, HUD toggles)
+    if (res.appliedProfile && backup.profile) {
+      const p = backup.profile;
+      if (p.playerName) {
+        this.hud.applyExternalPlayerName(p.playerName);
+        this.network.setLocalName(p.playerName);
+      }
+      if (p.carColor) {
+        this.localColor = p.carColor;
+        this.carMesh.setAccentColor(p.carColor);
+        this.effects.setTrailColor(p.carColor);
+        this.network.setLocalColor(p.carColor);
+        this.hud.applyExternalColor(p.carColor);
+      }
+      if (p.tuning) {
+        this.physics.setTuning(p.tuning);
+        this.hud.applyExternalTuning(this.physics.getTuning());
+      }
+      if (p.preferences) {
+        if (typeof p.preferences.pbGhostEnabled === 'boolean') {
+          this.pbGhostEnabled = p.preferences.pbGhostEnabled;
+          this.hud.setPbGhostEnabled(this.pbGhostEnabled);
+        }
+        if (typeof p.preferences.inputOverlayEnabled === 'boolean') {
+          this.inputOverlayEnabled = p.preferences.inputOverlayEnabled;
+          this.hud.setInputOverlayEnabled(this.inputOverlayEnabled);
+        }
+        if (typeof p.preferences.minimapEnabled === 'boolean') {
+          this.minimapEnabled = p.preferences.minimapEnabled;
+          this.minimap.setVisible(this.minimapEnabled);
+        }
+      }
+    }
+
+    this.hud.setBackupSummaryCount(this.getBackupSummary());
+
+    if (res.failedTracks.length > 0) {
+      this.hud.showErrorToast(`部分赛道写入失败（浏览器存储空间不足）`);
+    } else if (res.updatedTracks === 0 && !res.appliedProfile) {
+      this.hud.showPracticeToast(`导入完成：本地已有更优成绩（跳过 ${res.skippedTracks} 条）`, 'teleport');
+    } else {
+      const msgParts: string[] = [];
+      if (res.updatedTracks > 0) msgParts.push(`更新 ${res.updatedTracks} 条赛道`);
+      if (res.skippedTracks > 0) msgParts.push(`保留 ${res.skippedTracks} 条本地更快PB`);
+      if (res.appliedProfile) msgParts.push('涂装与调参已恢复');
+      this.hud.showPracticeToast(`导入成功：${msgParts.join(' · ')}`, 'load');
+      this.sound.playPracticeCue('load');
+    }
+
+    return res;
   }
 
   private loadTrackPbFromStorage(trackId: TrackId): void {
@@ -1200,6 +1319,7 @@ class GameApp {
         this.pbGhost.saveAndLoad(ghostData);
         this.hud.setCanShareGhost(this.pbGhost.hasRecording());
       }
+      this.hud.setBackupSummaryCount(this.getBackupSummary());
     }
     this.lastFinishIsNewPb = isNewPb;
 

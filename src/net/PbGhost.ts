@@ -2,9 +2,9 @@ import * as THREE from 'three';
 import { CarMesh } from '../scene/CarMesh';
 import { PbGhostData } from '../types';
 import { DEFAULT_TRACK_ID, TrackId } from '../track/TrackRegistry';
+import { getPbGhostStorageKey } from '../storage/SaveBackup';
 import { formatTimeMs } from '../ui/HudManager';
 
-const PB_GHOST_STORAGE_KEY = 'tm_stadium_pb_ghost_v1';
 const SAMPLE_HZ = 30;
 const FLOATS_PER_FRAME = 7; // px, py, pz, qx, qy, qz, qw
 const MAX_FRAMES = SAMPLE_HZ * 300; // cap at 5 minutes
@@ -113,9 +113,7 @@ export class PbGhostPlayer {
   }
 
   private getStorageKey(): string {
-    return this.trackId === DEFAULT_TRACK_ID
-      ? PB_GHOST_STORAGE_KEY
-      : `${PB_GHOST_STORAGE_KEY}_${this.trackId}`;
+    return getPbGhostStorageKey(this.trackId);
   }
 
   public setTrack(trackId: TrackId): void {
