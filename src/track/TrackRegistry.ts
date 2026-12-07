@@ -91,6 +91,10 @@ export interface TrackSectionConfig extends EnclosureRanges {
   boostRanges?: [number, number][];
   checkpointTs?: CheckpointMarkerSpec[];
   segments?: TrackSectionSegment[];
+  /** Marks a parallel split branch so sampleChunkSections maps branches over a shared sTotal span. */
+  isSplitBranch?: boolean;
+  /** Suppresses jump-gap ring/connector creation after this section. */
+  suppressJumpGapAfter?: boolean;
 }
 
 /** Visual skin per track (sky, lighting, ground, road/rail accents). Physics are never affected. */

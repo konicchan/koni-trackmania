@@ -85,9 +85,15 @@ export class VehiclePhysics {
   private rpm = 1200;
   private tuning: VehicleTuning = { ...DEFAULT_TUNING };
   private endlessSpeedScale = 1.0;
+  private endlessWallGlide = false;
+  private readonly wallGlideTangent = new THREE.Vector3();
 
   public setEndlessSpeedScale(scale: number): void {
     this.endlessSpeedScale = THREE.MathUtils.clamp(scale, 1.0, 1.25);
+  }
+
+  public setEndlessWallGlide(enabled: boolean): void {
+    this.endlessWallGlide = Boolean(enabled);
   }
 
   public setTuning(partial: Partial<VehicleTuning>): void {
@@ -706,13 +712,16 @@ export class VehiclePhysics {
     this.up.set(0, 1, 0).applyQuaternion(this.quaternion).normalize();
 
     // Wall collision resolution against Stadium guardrails (banked true inward normal)
+    this.wallGlideTangent.set(0, 0, 0);
     const hitWall = collider.resolveWallCollision(
       this.position,
       this.velocity,
       this.angularVelocity,
       this.right,
       this.forward,
-      this.up
+      this.up,
+      this.endlessWallGlide,
+      this.endlessWallGlide ? this.wallGlideTangent : undefined
     );
     if (hitWall) {
       // Gently align chassis upright toward road normal (or world up) during guardrail rubs
@@ -725,7 +734,30 @@ export class VehiclePhysics {
           Math.min(0.14, tiltSin * 0.25)
         );
         this.quaternion.premultiply(alignQuat).normalize();
+        this.forward.set(0, 0, -1).applyQuaternion(this.quaternion).normalize();
+        this.right.set(1, 0, 0).applyQuaternion(this.quaternion).normalize();
         this.up.set(0, 1, 0).applyQuaternion(this.quaternion).normalize();
+      }
+
+      // Endless-only wall glide: gently align vehicle nose yaw toward guardrail tangent
+      if (this.endlessWallGlide && this.wallGlideTangent.lengthSq() > 0.5) {
+        const fwdHoriz = new THREE.Vector3(this.forward.x, 0, this.forward.z);
+        if (fwdHoriz.lengthSq() > 1e-4) {
+          fwdHoriz.normalize();
+          const crossY = fwdHoriz.x * this.wallGlideTangent.z - fwdHoriz.z * this.wallGlideTangent.x;
+          const dotH = THREE.MathUtils.clamp(fwdHoriz.dot(this.wallGlideTangent), -1, 1);
+          if (dotH > 0.35) {
+            const yawErr = Math.atan2(-crossY, dotH);
+            const yawStep = THREE.MathUtils.clamp(yawErr * 0.18, -0.06, 0.06);
+            if (Math.abs(yawStep) > 1e-4) {
+              const yawQuat = new THREE.Quaternion().setFromAxisAngle(this.up, yawStep);
+              this.quaternion.premultiply(yawQuat).normalize();
+              this.forward.set(0, 0, -1).applyQuaternion(this.quaternion).normalize();
+              this.right.set(1, 0, 0).applyQuaternion(this.quaternion).normalize();
+              this.up.set(0, 1, 0).applyQuaternion(this.quaternion).normalize();
+            }
+          }
+        }
       }
     }
 

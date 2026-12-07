@@ -663,6 +663,8 @@ export class TrackCollider {
   /**
    * Resolves horizontal/banked chassis contacts against stadium guardrails with smooth wall-sliding.
    * Uses the true inward wall normal (parallel to banked decks) so banked turns never push cars downward.
+   * When `wallGlide` is true (Endless Survival mode ONLY), shallow scrapes (< 38°) project velocity
+   * smoothly along the rail tangent retaining 88%~93% speed and output the glide tangent for gentle yaw alignment.
    */
   public resolveWallCollision(
     pos: THREE.Vector3,
@@ -670,7 +672,9 @@ export class TrackCollider {
     angVel: THREE.Vector3,
     right: THREE.Vector3,
     forward: THREE.Vector3,
-    up: THREE.Vector3
+    up: THREE.Vector3,
+    wallGlide = false,
+    outGlideTangent?: THREE.Vector3
   ): boolean {
     const hit: RaycastHit = {
       hit: false,
@@ -683,6 +687,7 @@ export class TrackCollider {
     const probeOrigin = new THREE.Vector3();
     const probeDir = new THREE.Vector3();
     let collided = false;
+    let glided = false;
 
     // 6 lateral probes + 2 forward-diagonal nose probes originating inside chassis
     const probes: [number, number, number, number][] = [
@@ -713,6 +718,55 @@ export class TrackCollider {
           if (push.lengthSq() > 1e-6) {
             pos.addScaledVector(push, penetration);
             const vIntoWall = vel.dot(push);
+
+            if (wallGlide) {
+              const vHorizLen = Math.hypot(vel.x, vel.z);
+              const nHorizLen = Math.hypot(push.x, push.z);
+              let impactAngleDeg = 90;
+              if (vHorizLen > 4.0 && nHorizLen > 1e-4) {
+                const nHx = push.x / nHorizLen;
+                const nHz = push.z / nHorizLen;
+                const dotH = vel.x * nHx + vel.z * nHz;
+                if (dotH < 0) {
+                  const sinAngle = Math.min(1, Math.abs(dotH) / vHorizLen);
+                  impactAngleDeg = THREE.MathUtils.radToDeg(Math.asin(sinAngle));
+                } else {
+                  impactAngleDeg = 0;
+                }
+              }
+
+              if (vHorizLen > 4.0 && impactAngleDeg < 38) {
+                // Shallow wall scrape (< 38°): smooth tangent projection preserving 88%~93% speed
+                const origY = vel.y;
+                if (vIntoWall < 0) {
+                  vel.addScaledVector(push, -vIntoWall);
+                }
+                const tangHorizLen = Math.hypot(vel.x, vel.z);
+                if (tangHorizLen > 1e-3) {
+                  if (vIntoWall < -0.25) {
+                    const retention = THREE.MathUtils.lerp(0.93, 0.88, impactAngleDeg / 38);
+                    const targetHorizSpeed = vHorizLen * retention;
+                    const scale = targetHorizSpeed / tangHorizLen;
+                    vel.x *= scale;
+                    vel.z *= scale;
+                    vel.y = origY * 0.96;
+                    // Gentle anti-clip push-off without harsh bounce
+                    vel.addScaledVector(push, 0.35);
+                  } else {
+                    vel.multiplyScalar(0.999);
+                  }
+                  if (outGlideTangent) {
+                    const invL = 1 / Math.hypot(vel.x, vel.z);
+                    outGlideTangent.set(vel.x * invL, 0, vel.z * invL);
+                    glided = true;
+                  }
+                }
+                angVel.multiplyScalar(0.78);
+                continue;
+              }
+            }
+
+            // Standard wall collision response (all 5 regular tracks, and >= 38° impacts in Endless)
             if (vIntoWall < 0) {
               vel.addScaledVector(push, -vIntoWall * 1.04);
               vel.multiplyScalar(0.996);
@@ -721,6 +775,10 @@ export class TrackCollider {
           }
         }
       }
+    }
+
+    if (outGlideTangent && !glided) {
+      outGlideTangent.set(0, 0, 0);
     }
 
     return collided;

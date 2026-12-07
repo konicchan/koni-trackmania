@@ -36,7 +36,131 @@ export type EndlessTemplateKind =
   | 'rollercoaster'
   | 'high_bank_sweeper'
   | 'corkscrew_dive'
-  | 'sky_ridge';
+  | 'sky_ridge'
+  | 'split_route';
+
+export type TemplateSpeedTier = 'low' | 'mid' | 'high';
+export type TemplateRhythmCategory = 'fast_flow' | 'tech_turn' | 'spectacle';
+
+export interface TemplateMeta {
+  entrySpeed: TemplateSpeedTier;
+  exitSpeed: TemplateSpeedTier;
+  category: TemplateRhythmCategory;
+  minChunk: number;
+  cooldown: number;
+  modifierCompatible: boolean;
+}
+
+export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
+  straight_boost: {
+    entrySpeed: 'low',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 0,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  rollercoaster: {
+    entrySpeed: 'mid',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  high_bank_sweeper: {
+    entrySpeed: 'high',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  banked_bowl: {
+    entrySpeed: 'high',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  neon_tunnel: {
+    entrySpeed: 'mid',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: false,
+  },
+  glass_dome: {
+    entrySpeed: 'mid',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: false,
+  },
+  corkscrew_dive: {
+    entrySpeed: 'mid',
+    exitSpeed: 'high',
+    category: 'fast_flow',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  s_chicane: {
+    entrySpeed: 'mid',
+    exitSpeed: 'mid',
+    category: 'tech_turn',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: true,
+  },
+  curb_hairpin: {
+    entrySpeed: 'mid',
+    exitSpeed: 'low',
+    category: 'tech_turn',
+    minChunk: 1,
+    cooldown: 3,
+    modifierCompatible: false,
+  },
+  split_route: {
+    entrySpeed: 'mid',
+    exitSpeed: 'high',
+    category: 'spectacle',
+    minChunk: 2,
+    cooldown: 4,
+    modifierCompatible: false,
+  },
+  big_jump: {
+    entrySpeed: 'high',
+    exitSpeed: 'mid',
+    category: 'spectacle',
+    minChunk: 3,
+    cooldown: 4,
+    modifierCompatible: false,
+  },
+  helix_loop: {
+    entrySpeed: 'high',
+    exitSpeed: 'mid',
+    category: 'spectacle',
+    minChunk: 3,
+    cooldown: 4,
+    modifierCompatible: false,
+  },
+  sky_ridge: {
+    entrySpeed: 'mid',
+    exitSpeed: 'mid',
+    category: 'spectacle',
+    minChunk: 4,
+    cooldown: 4,
+    modifierCompatible: false,
+  },
+};
+
+const ALL_TEMPLATES: readonly EndlessTemplateKind[] = Object.keys(
+  TEMPLATE_META
+) as EndlessTemplateKind[];
 
 export interface EndlessDifficulty {
   speedScale: number;
@@ -105,12 +229,6 @@ const SAFE_NODE_MIN_Y = MIN_ELEVATION_Y + 2.0; // Spline dip margin so interpola
 const SAFE_NODE_MAX_Y = MAX_ELEVATION_Y - 2.5; // Spline crest margin so interpolated samples stay strictly <= 72
 const CHUNKS_BEHIND = 2;
 const CHUNKS_AHEAD = 3;
-
-const SPECIAL_TEMPLATES: ReadonlySet<EndlessTemplateKind> = new Set([
-  'big_jump',
-  'helix_loop',
-  'sky_ridge',
-]);
 
 function createMulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -470,7 +588,11 @@ function sampleChunkSections(
 
   let sCursor = startS;
 
-  sections.forEach((sec, sectionIdx) => {
+  const sampleSingleSection = (
+    sec: TrackSectionConfig,
+    sectionIdx: number,
+    secStartS: number
+  ): { startIdx: number; endIdx: number; len: number } => {
     const segments: TrackSectionSegment[] =
       sec.segments && sec.segments.length > 0
         ? sec.segments
@@ -486,6 +608,7 @@ function sampleChunkSections(
           ];
 
     const secStartIdx = samples.length;
+    let localS = secStartS;
     segments.forEach((seg, segIdx) => {
       if (seg.kind === 'spline') {
         const addedLen = appendSplineSegmentToChunk(
@@ -497,10 +620,10 @@ function sampleChunkSections(
           seg.tunnelRanges ?? [],
           seg.domeRanges ?? [],
           sectionIdx,
-          sCursor,
+          localS,
           segIdx > 0
         );
-        sCursor += addedLen;
+        localS += addedLen;
       } else if (seg.kind === 'helix_loop') {
         const entrySample = samples[samples.length - 1];
         if (entrySample) {
@@ -509,19 +632,58 @@ function sampleChunkSections(
             seg.loop,
             entrySample,
             sectionIdx,
-            sCursor
+            localS
           );
-          sCursor += addedLen;
+          localS += addedLen;
         }
       }
     });
     const secEndIdx = samples.length - 1;
     sectionSampleRanges.push([secStartIdx, secEndIdx]);
-  });
+    return { startIdx: secStartIdx, endIdx: secEndIdx, len: localS - secStartS };
+  };
+
+  let idx = 0;
+  while (idx < sections.length) {
+    if (sections[idx].isSplitBranch) {
+      // Sample all consecutive parallel split branches from the same shared sTotal base
+      const branchBaseS = sCursor;
+      const branchMeta: Array<{ startIdx: number; endIdx: number; len: number }> = [];
+      let sumLen = 0;
+      while (idx < sections.length && sections[idx].isSplitBranch) {
+        const info = sampleSingleSection(sections[idx], idx, branchBaseS);
+        branchMeta.push(info);
+        sumLen += info.len;
+        idx++;
+      }
+      const refSpan = branchMeta.length > 0 ? sumLen / branchMeta.length : 0;
+      // Remap each parallel branch's sTotal smoothly across [branchBaseS, branchBaseS + refSpan]
+      // while keeping `s` as true arc-length so road UVs stay distortion-free.
+      for (const info of branchMeta) {
+        if (info.len > 1e-4 && info.endIdx >= info.startIdx) {
+          const scale = refSpan / info.len;
+          for (let k = info.startIdx; k <= info.endIdx; k++) {
+            const rel = samples[k].sTotal - branchBaseS;
+            samples[k].sTotal = branchBaseS + rel * scale;
+          }
+        }
+      }
+      sCursor = branchBaseS + refSpan;
+    } else {
+      const info = sampleSingleSection(sections[idx], idx, sCursor);
+      sCursor += info.len;
+      idx++;
+    }
+  }
 
   checkpoints.sort((a, b) => a.index - b.index);
 
   for (let i = 0; i < sectionSampleRanges.length - 1; i++) {
+    const curSec = sections[i];
+    const nextSec = sections[i + 1];
+    if (curSec.suppressJumpGapAfter || curSec.isSplitBranch || nextSec?.isSplitBranch) {
+      continue;
+    }
     const secEnd = samples[sectionSampleRanges[i][1]];
     const nextStart = samples[sectionSampleRanges[i + 1][0]];
     if (secEnd && nextStart) {
@@ -870,27 +1032,14 @@ export class EndlessTrackManager {
   private pickTemplate(chunkIdx: number): EndlessTemplateKind {
     if (chunkIdx === 0) return 'straight_boost';
 
-    const pool: EndlessTemplateKind[] = [
-      'straight_boost',
-      's_chicane',
-      'rollercoaster',
-      'high_bank_sweeper',
-      'corkscrew_dive',
-      'neon_tunnel',
-      'curb_hairpin',
-      'banked_bowl',
-      'glass_dome',
-    ];
+    const prevTemplate = this.chunkSpecs[chunkIdx - 1]?.template ?? 'straight_boost';
+    const prevExitSpeed = TEMPLATE_META[prevTemplate].exitSpeed;
 
-    if (chunkIdx >= 3) {
-      pool.push('big_jump', 'helix_loop');
-    }
-    if (chunkIdx >= 4) {
-      pool.push('sky_ridge');
-    }
+    const unlocked = ALL_TEMPLATES.filter((tpl) => TEMPLATE_META[tpl].minChunk <= chunkIdx);
 
-    const filtered = pool.filter((tpl) => {
-      const cooldown = SPECIAL_TEMPLATES.has(tpl) ? 4 : 3;
+    // 1. Apply 3-chunk (normal) / 4-chunk (special) anti-repeat cooldown
+    const cooledDown = unlocked.filter((tpl) => {
+      const cooldown = TEMPLATE_META[tpl].cooldown;
       const startCheck = Math.max(0, chunkIdx - cooldown);
       for (let i = startCheck; i < chunkIdx; i++) {
         if (this.chunkSpecs[i]?.template === tpl) {
@@ -900,9 +1049,150 @@ export class EndlessTrackManager {
       return true;
     });
 
-    const candidates = filtered.length > 0 ? filtered : pool;
-    const chosenIdx = Math.floor(this.rng() * candidates.length);
-    return candidates[chosenIdx];
+    let candidates = cooledDown.length > 0 ? cooledDown : unlocked;
+
+    // 2. Speed-matching hard guard: never follow a low-speed exit directly with big_jump or helix_loop
+    if (prevExitSpeed === 'low') {
+      const safeAfterLow = candidates.filter((tpl) => tpl !== 'big_jump' && tpl !== 'helix_loop');
+      if (safeAfterLow.length > 0) {
+        candidates = safeAfterLow;
+      }
+    }
+
+    // 3. Wave rhythm target: 2 fast_flow -> 1 tech_turn -> 1 spectacle
+    const rhythmPhase = (chunkIdx - 1) % 4;
+    const targetCategory: TemplateRhythmCategory =
+      rhythmPhase < 2 ? 'fast_flow' : rhythmPhase === 2 ? 'tech_turn' : 'spectacle';
+
+    const weights = candidates.map((tpl) => {
+      const meta = TEMPLATE_META[tpl];
+      let w = 1.0;
+
+      // Rhythm wave preference
+      if (meta.category === targetCategory) {
+        w *= targetCategory === 'fast_flow' ? 2.6 : 2.8;
+      } else if (targetCategory === 'spectacle' && meta.category === 'fast_flow') {
+        // Fallback smoothly to fast_flow before spectacle templates unlock
+        w *= 1.3;
+      }
+
+      // Momentum transition preference
+      if (prevExitSpeed === 'low') {
+        if (tpl === 'straight_boost' || tpl === 'rollercoaster') {
+          w *= 2.6;
+        } else if (meta.entrySpeed === 'mid') {
+          w *= 1.6;
+        } else if (meta.entrySpeed === 'high') {
+          w *= 0.45;
+        }
+      } else if (prevExitSpeed === 'high') {
+        if (
+          tpl === 'high_bank_sweeper' ||
+          tpl === 'banked_bowl' ||
+          tpl === 'split_route' ||
+          tpl === 'big_jump' ||
+          tpl === 'helix_loop'
+        ) {
+          w *= 2.2;
+        } else if (meta.entrySpeed === 'high') {
+          w *= 1.5;
+        }
+      }
+
+      return w;
+    });
+
+    let totalWeight = 0;
+    for (const w of weights) totalWeight += w;
+
+    let roll = this.rng() * totalWeight;
+    for (let i = 0; i < candidates.length; i++) {
+      roll -= weights[i];
+      if (roll <= 0) {
+        return candidates[i];
+      }
+    }
+    return candidates[candidates.length - 1];
+  }
+
+  /**
+   * Decoupled visual structure & road edge modifier pass.
+   * Deterministically mixes Glass Domes, Neon Tunnels, and flat/low-bank curbs or open-edge segments
+   * onto compatible templates while ensuring crest safety and identical multiplayer generation.
+   */
+  private applyStructureModifiers(
+    template: EndlessTemplateKind,
+    chunkIdx: number,
+    sections: TrackSectionConfig[]
+  ): void {
+    if (chunkIdx === 0 || !TEMPLATE_META[template].modifierCompatible) return;
+    if (sections.length !== 1) return;
+    const sec = sections[0];
+    if (!sec.nodes || sec.nodes.length < 8) return;
+    if ((sec.tunnelRanges && sec.tunnelRanges.length > 0) || (sec.domeRanges && sec.domeRanges.length > 0)) {
+      return;
+    }
+
+    const nodes = sec.nodes;
+    const modRoll = this.rng();
+
+    // ~42%: Keep open-air original
+    if (modRoll < 0.42) return;
+
+    // Check whether a node index range [i0, i1] has any sharp convex crest that could launch cars into a roof
+    const isRangeCrestSafe = (i0: number, i1: number): boolean => {
+      for (let i = Math.max(1, i0); i <= Math.min(nodes.length - 2, i1); i++) {
+        const yPrev = nodes[i - 1].pos[1];
+        const yCur = nodes[i].pos[1];
+        const yNext = nodes[i + 1].pos[1];
+        const convexBump = yCur - 0.5 * (yPrev + yNext);
+        if (convexBump > 3.2) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // ~42% (0.42..0.84): Overlay Glass Dome or Neon Tunnel on a crest-safe span
+    if (modRoll < 0.84) {
+      const wantDome = modRoll < 0.64;
+      const fullSpan = this.rng() < 0.45;
+      const t0 = fullSpan ? this.randRange(0.14, 0.2) : this.randRange(0.22, 0.34);
+      const t1 = fullSpan ? this.randRange(0.7, 0.78) : this.randRange(0.56, 0.68);
+      const i0 = Math.floor(t0 * (nodes.length - 1));
+      const i1 = Math.ceil(t1 * (nodes.length - 1));
+
+      if (isRangeCrestSafe(i0, i1)) {
+        if (wantDome) {
+          sec.domeRanges = [[t0, t1]];
+        } else {
+          sec.tunnelRanges = [[t0, t1]];
+        }
+        return;
+      }
+      // If crest-unsafe (e.g. steep rollercoaster peak), fall through to road edge modifier
+    }
+
+    // ~16% (or crest-unsafe fallback): Flat / low-bank (|bankDeg| <= 8°) curb or local wall-drop modifier
+    const flatIndices: number[] = [];
+    for (let i = 3; i < nodes.length - 3; i++) {
+      if (Math.abs(nodes[i].bankDeg) <= 8) {
+        flatIndices.push(i);
+      }
+    }
+    if (flatIndices.length < 2) return;
+
+    const dropWalls = chunkIdx >= 2 && this.rng() < 0.5;
+    const spanLen = Math.min(flatIndices.length, dropWalls ? 2 : 3);
+    const startPick = Math.floor(this.rng() * (flatIndices.length - spanLen + 1));
+
+    for (let k = 0; k < spanLen; k++) {
+      const node = nodes[flatIndices[startPick + k]];
+      node.hasCurb = true;
+      if (dropWalls) {
+        node.hasWall = false;
+      }
+    }
   }
 
   private randRange(min: number, max: number): number {
@@ -1038,7 +1328,19 @@ export class EndlessTrackManager {
           targetHalfWidth
         );
         break;
+      case 'split_route':
+        result = this.buildSplitRoute(
+          chunkIdx,
+          startPos,
+          startYaw,
+          startHalfWidth,
+          targetHalfWidth
+        );
+        break;
     }
+
+    // Apply decoupled visual structure & road-edge modifiers deterministically
+    this.applyStructureModifiers(template, chunkIdx, result.sections);
 
     // Sample once to compute exact arc-length and checkpoint poses (discard temporary samples)
     const built = sampleChunkSections(result.sections, startS);
@@ -1848,6 +2150,154 @@ export class EndlessTrackManager {
       ],
       endPos: cur.getPos(),
       endYaw: cur.yaw,
+      endHalfWidth: endHW,
+    };
+  }
+
+  private buildSplitRoute(
+    chunkIdx: number,
+    startPos: THREE.Vector3,
+    startYaw: number,
+    startHW: number,
+    endHW: number
+  ): TemplateBuildResult {
+    const splitYaw = clampYaw(startYaw);
+    const fwd = yawToForward(splitYaw);
+    const right = yawToRight(splitYaw);
+    const startY = clampElev(startPos.y);
+    const endY = this.chooseTargetElevation(startY);
+
+    // Deterministic left/right mirror: +1 = aggressive shortcut on right, -1 = on left
+    const aggSide = this.rng() < 0.5 ? 1 : -1;
+    const safeSide = -aggSide;
+
+    const wideHW = Math.max(startHW * 1.55, endHW * 1.55, 14.5);
+    const safeHW = Math.max(7.6, endHW * 1.05);
+    const aggHW = Math.max(5.4, endHW * 0.72);
+    const branchSpan = this.randRange(162, 178); // 150~180m parallel dual routes
+
+    // Section 0: Wide straight split-approach deck so fork is clearly visible ahead
+    const entryCur = new PathCursor(startPos, splitYaw, startHW);
+    entryCur.addLeadIn(startHW);
+    entryCur.step(20, splitYaw, startY, THREE.MathUtils.lerp(startHW, wideHW, 0.48), 0, false, true);
+    entryCur.step(22, splitYaw, startY, wideHW, 0, true, true);
+    const splitOrigin = entryCur.getPos();
+
+    const mergeOrigin = splitOrigin
+      .clone()
+      .addScaledVector(fwd, branchSpan)
+      .setY(endY);
+
+    const makeBranchPoint = (along: number, lat: number, y: number): [number, number, number] => [
+      splitOrigin.x + fwd.x * along + right.x * lat,
+      clampElev(y),
+      splitOrigin.z + fwd.z * along + right.z * lat,
+    ];
+
+    // Section 1 (Parallel Safe Branch): wider, full guardrails, sweeping outer arc
+    const safeStartLat = safeSide * Math.max(5.5, wideHW - safeHW);
+    const safeOuterLat = safeSide * this.randRange(26, 33);
+    const safeBank = -safeSide * this.randRange(9, 14);
+    const safeMidY = clampElev(0.5 * (startY + endY) + this.randRange(-2.5, 3.5));
+
+    const safeNodes: TrackControlNode[] = [
+      { pos: makeBranchPoint(0, safeStartLat, startY), halfWidth: safeHW, bankDeg: 0, hasCurb: false, hasWall: false },
+      { pos: makeBranchPoint(12, safeStartLat, startY), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: true },
+      {
+        pos: makeBranchPoint(branchSpan * 0.25, THREE.MathUtils.lerp(safeStartLat, safeOuterLat, 0.72), THREE.MathUtils.lerp(startY, safeMidY, 0.6)),
+        halfWidth: safeHW * 1.04,
+        bankDeg: safeBank * 0.7,
+        hasCurb: true,
+        hasWall: true,
+      },
+      {
+        pos: makeBranchPoint(branchSpan * 0.5, safeOuterLat, safeMidY),
+        halfWidth: safeHW * 1.08,
+        bankDeg: safeBank,
+        hasCurb: true,
+        hasWall: true,
+      },
+      {
+        pos: makeBranchPoint(branchSpan * 0.75, THREE.MathUtils.lerp(safeStartLat, safeOuterLat, 0.72), THREE.MathUtils.lerp(safeMidY, endY, 0.6)),
+        halfWidth: safeHW * 1.04,
+        bankDeg: safeBank * 0.7,
+        hasCurb: true,
+        hasWall: true,
+      },
+      { pos: makeBranchPoint(branchSpan - 12, safeStartLat, endY), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(branchSpan, safeStartLat, endY), halfWidth: safeHW, bankDeg: 0, hasCurb: false, hasWall: false },
+    ];
+
+    // Section 2 (Parallel Aggressive Shortcut): straighter, narrower, unguarded mid-section + curbs + exit boost
+    const aggStartLat = aggSide * Math.max(6.2, wideHW - aggHW - 0.5);
+    const aggMidLat = aggSide * this.randRange(12.5, 15.5);
+    const aggMidY = clampElev(0.5 * (startY + endY) + this.randRange(1.5, 4.5));
+
+    const aggNodes: TrackControlNode[] = [
+      { pos: makeBranchPoint(0, aggStartLat, startY), halfWidth: aggHW * 1.08, bankDeg: 0, hasCurb: false, hasWall: false },
+      { pos: makeBranchPoint(12, aggStartLat, startY), halfWidth: aggHW * 1.04, bankDeg: 0, hasCurb: true, hasWall: true },
+      {
+        pos: makeBranchPoint(branchSpan * 0.3, aggMidLat, THREE.MathUtils.lerp(startY, aggMidY, 0.7)),
+        halfWidth: aggHW,
+        bankDeg: 0,
+        hasCurb: true,
+        hasWall: false,
+      },
+      {
+        pos: makeBranchPoint(branchSpan * 0.52, aggMidLat, aggMidY),
+        halfWidth: aggHW,
+        bankDeg: 0,
+        hasCurb: true,
+        hasWall: false,
+      },
+      {
+        pos: makeBranchPoint(branchSpan * 0.74, aggMidLat, THREE.MathUtils.lerp(aggMidY, endY, 0.7)),
+        halfWidth: aggHW,
+        bankDeg: 0,
+        hasCurb: true,
+        hasWall: false,
+      },
+      { pos: makeBranchPoint(branchSpan - 12, aggStartLat, endY), halfWidth: aggHW * 1.04, bankDeg: 0, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(branchSpan, aggStartLat, endY), halfWidth: aggHW * 1.08, bankDeg: 0, hasCurb: false, hasWall: false },
+    ];
+
+    // Section 3: Wide merge deck tapering smoothly to single exit straight + unified Checkpoint
+    const exitCur = new PathCursor(mergeOrigin, splitYaw, wideHW);
+    exitCur.step(20, splitYaw, endY, THREE.MathUtils.lerp(wideHW, endHW, 0.52), 0, true, true);
+    exitCur.step(24, splitYaw, endY, endHW, 0, false, true);
+    exitCur.step(24, splitYaw, endY, endHW, 0, false, true);
+    exitCur.addLeadOut(endHW, endY);
+
+    return {
+      sections: [
+        {
+          nodes: entryCur.nodes,
+          boostRanges: [],
+          checkpointTs: [],
+          suppressJumpGapAfter: true,
+        },
+        {
+          nodes: safeNodes,
+          boostRanges: [],
+          checkpointTs: [],
+          isSplitBranch: true,
+          suppressJumpGapAfter: true,
+        },
+        {
+          nodes: aggNodes,
+          boostRanges: [[0.66, 0.84]],
+          checkpointTs: [],
+          isSplitBranch: true,
+          suppressJumpGapAfter: true,
+        },
+        {
+          nodes: exitCur.nodes,
+          boostRanges: [],
+          checkpointTs: [{ t: 0.74, index: chunkIdx + 1 }],
+        },
+      ],
+      endPos: exitCur.getPos(),
+      endYaw: exitCur.yaw,
       endHalfWidth: endHW,
     };
   }

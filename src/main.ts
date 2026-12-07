@@ -253,6 +253,7 @@ class GameApp {
       this.environment = new StadiumEnvironment(this.scene, this.track.theme);
     }
     this.physics = new VehiclePhysics();
+    this.physics.setEndlessWallGlide(bootEndless);
 
     // Local Car (defaults to 1P Fluorescent Yellow), PB Ghost, Camera & FX
     this.carMesh = new CarMesh({ color: SLOT_COLORS[0], isGhost: false });
@@ -1043,6 +1044,7 @@ class GameApp {
         (this.isInMultiplayerRoom() || shouldBroadcast ? this.network.getEndlessSeed() : generateRandomSeed());
 
       this.pbGhost.carMesh.group.visible = false;
+      this.physics.setEndlessWallGlide(true);
       this.environment.setEndlessMode(true);
       this.minimap.setEndlessMode(true);
       this.rebuildEndlessTrack(seed);
@@ -1063,6 +1065,7 @@ class GameApp {
     // Switching to a standard track (from Endless or from another standard track)
     if (wasEndless) {
       this.physics.setEndlessSpeedScale(1.0);
+      this.physics.setEndlessWallGlide(false);
       this.environment.setEndlessMode(false);
       this.minimap.setEndlessMode(false);
       this.hud.setEndlessMode(false);
