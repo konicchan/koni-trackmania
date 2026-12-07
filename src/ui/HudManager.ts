@@ -1401,8 +1401,8 @@ export class HudManager {
     this.endlessMode = enabled;
     this.endlessDiffRow.classList.toggle('hidden', !enabled);
     this.endlessDistBadgeEl.classList.toggle('hidden', !enabled);
-    this.btnTogglePbGhost.classList.toggle('hidden', enabled);
-    this.btnToggleInputOverlay.classList.toggle('hidden', enabled);
+    this.btnTogglePbGhost.classList.toggle('endless-hidden', enabled);
+    this.btnToggleInputOverlay.classList.toggle('endless-hidden', enabled);
     this.btnShareGhost.classList.toggle('hidden', enabled || !this.canShareGhostCache);
     if (enabled) {
       this.inputOverlayRow.classList.add('hidden');
@@ -1410,9 +1410,7 @@ export class HudManager {
     }
     this.btnStartRace.textContent = enabled ? '3-2-1 无尽同步发车' : '3-2-1 自由同步发车';
     if (this.pbLabelEl) {
-      this.pbLabelEl.textContent = enabled
-        ? `BEST·${ENDLESS_DIFFICULTY_PRESETS[this.endlessDifficulty].label}`
-        : 'PB';
+      this.pbLabelEl.textContent = 'PB';
     }
     this.lapTimerEl.classList.remove('endless-danger');
     this.cpBadgeEl.classList.remove('endless-bonus');
@@ -1429,16 +1427,12 @@ export class HudManager {
     for (const btn of this.endlessDiffBtns) {
       btn.classList.toggle('selected', btn.dataset.diff === difficulty);
     }
-    if (this.endlessMode && this.pbLabelEl) {
-      this.pbLabelEl.textContent = `BEST·${ENDLESS_DIFFICULTY_PRESETS[difficulty].label}`;
-    }
   }
 
-  public setEndlessBestDistance(meters: number | null, difficultyLabel?: string): void {
+  public setEndlessBestDistance(meters: number | null, _difficultyLabel?: string): void {
     if (!this.endlessMode) return;
     if (this.pbLabelEl) {
-      const label = difficultyLabel ?? ENDLESS_DIFFICULTY_PRESETS[this.endlessDifficulty].label;
-      this.pbLabelEl.textContent = `BEST·${label}`;
+      this.pbLabelEl.textContent = 'PB';
     }
     this.pbTimeEl.textContent =
       meters !== null && Number.isFinite(meters) && meters > 0

@@ -142,6 +142,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .brand-tag {
@@ -149,6 +150,18 @@ body {
   font-weight: 800;
   letter-spacing: 0.12em;
   color: var(--cyan);
+}
+
+.room-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.backup-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .room-panel.collapsed {
@@ -168,11 +181,11 @@ body {
 }
 
 .room-panel.collapsed .brand-tag,
+.room-panel.collapsed .backup-header-btn,
 .room-panel.collapsed .name-row,
 .room-panel.collapsed .color-row,
 .room-panel.collapsed .track-row,
 .room-panel.collapsed .endless-diff-row,
-.room-panel.collapsed .backup-strip,
 .room-panel.collapsed .room-actions,
 .room-panel.collapsed .room-active {
   display: none;
@@ -891,6 +904,11 @@ body {
   row-gap: 5px;
   color: var(--muted);
   font-size: 11px;
+}
+
+.btn-ghost-toggle.endless-hidden {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .btn-ghost-toggle {
