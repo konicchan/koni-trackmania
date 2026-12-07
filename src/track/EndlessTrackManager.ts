@@ -66,7 +66,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
-    modifierCompatible: true,
+    modifierCompatible: false,
   },
   high_bank_sweeper: {
     entrySpeed: 'high',
@@ -280,6 +280,8 @@ class PathCursor {
   public z: number;
   public yaw: number;
   public readonly nodes: TrackControlNode[] = [];
+  private leadInDone = false;
+  private stepsAfterLeadIn = 0;
 
   constructor(startPos: THREE.Vector3, startYaw: number, startHalfWidth: number) {
     this.x = startPos.x;
@@ -299,13 +301,15 @@ class PathCursor {
     // 2 additional collinear nodes at +6m and +12m so P0, P1, P2 are strictly collinear along startYaw
     this.step(6, this.yaw, this.y, halfWidth, 0, false, true);
     this.step(6, this.yaw, this.y, halfWidth, 0, false, true);
+    this.leadInDone = true;
+    this.stepsAfterLeadIn = 0;
   }
 
   public addLeadOut(halfWidth: number, targetY?: number): void {
     const finalY = targetY !== undefined ? clampElev(targetY) : this.y;
     // 2 collinear +6m nodes (+12m total) at endYaw & finalY for strict horizontal C1 seam continuity
-    this.step(6, this.yaw, finalY, halfWidth, 0, false, true);
-    this.step(6, this.yaw, finalY, halfWidth, 0, false, true);
+    this.step(6, this.yaw, finalY, halfWidth, 0, false, true, true);
+    this.step(6, this.yaw, finalY, halfWidth, 0, false, true, true);
   }
 
   public step(
@@ -315,13 +319,25 @@ class PathCursor {
     halfWidth: number,
     bankDeg = 0,
     hasCurb = false,
-    hasWall = true
+    hasWall = true,
+    allowSteep = false
   ): void {
     const clampedYaw = clampYaw(nextYaw);
     const midYaw = 0.5 * (this.yaw + clampedYaw);
     this.x += Math.sin(midYaw) * dist;
     this.z += -Math.cos(midYaw) * dist;
-    this.y = clampElev(nextY);
+
+    let targetY = clampElev(nextY);
+    if (!allowSteep && dist > 1) {
+      const maxSlope = this.leadInDone && this.stepsAfterLeadIn === 0 ? 0.14 : 0.22;
+      const maxDy = dist * maxSlope;
+      targetY = clampElev(THREE.MathUtils.clamp(targetY, this.y - maxDy, this.y + maxDy));
+    }
+    if (this.leadInDone) {
+      this.stepsAfterLeadIn++;
+    }
+
+    this.y = targetY;
     this.yaw = clampedYaw;
     this.nodes.push({
       pos: [this.x, this.y, this.z],
@@ -1146,7 +1162,7 @@ export class EndlessTrackManager {
         const yCur = nodes[i].pos[1];
         const yNext = nodes[i + 1].pos[1];
         const convexBump = yCur - 0.5 * (yPrev + yNext);
-        if (convexBump > 3.2) {
+        if (convexBump > 1.6) {
           return false;
         }
       }
@@ -1377,23 +1393,25 @@ export class EndlessTrackManager {
     cur.addLeadIn(startHW);
 
     const isOpening = chunkIdx === 0;
-    const endY = isOpening ? startPos.y : this.chooseTargetElevation(startPos.y);
+    const endY = isOpening
+      ? startPos.y
+      : clampElev(THREE.MathUtils.clamp(startPos.y + this.randRange(-4.5, 4.5), TARGET_MIN_Y, TARGET_MAX_Y));
     const driftYaw = isOpening
       ? 0
       : clampYaw(startYaw * 0.65 + THREE.MathUtils.degToRad(this.randRange(-20, 20)));
     const midYaw = isOpening ? 0 : 0.5 * (startYaw + driftYaw);
-    const crestDelta = isOpening ? 3.0 : this.randRange(-9.5, 11.0);
-    const dipDelta = isOpening ? -2.0 : this.randRange(-9.0, 9.0);
+    const crestDelta = isOpening ? 2.2 : this.randRange(-3.2, 3.2);
+    const dipDelta = isOpening ? -1.5 : this.randRange(-2.8, 2.8);
     const midHW = 0.5 * (startHW + endHW);
     const subtleBank = isOpening ? 0 : THREE.MathUtils.clamp((startYaw - driftYaw) * 18, -8, 8);
 
-    cur.step(44, startYaw, clampElev(startPos.y + crestDelta * 0.65), midHW, 0, false, true);
+    cur.step(44, startYaw, clampElev(startPos.y + crestDelta * 0.55), midHW, 0, false, true);
     cur.step(50, midYaw, clampElev(startPos.y + crestDelta), midHW, subtleBank, false, true);
     cur.step(50, midYaw, clampElev(0.5 * (startPos.y + endY) + dipDelta), endHW, subtleBank * 0.5, false, true);
-    cur.step(48, driftYaw, clampElev(endY + dipDelta * 0.35), endHW, 0, false, true);
+    cur.step(48, driftYaw, clampElev(endY + dipDelta * 0.3), endHW, 0, false, true);
     cur.step(46, driftYaw, endY, endHW, 0, false, true);
     cur.step(30, driftYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     const checkpointTs: CheckpointMarkerSpec[] = isOpening
       ? [
@@ -1434,10 +1452,12 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const endY = this.chooseTargetElevation(startPos.y);
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startPos.y + this.randRange(-2.5, 2.5), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
     const midY = 0.5 * (startPos.y + endY);
     const midHW = 0.5 * (startHW + endHW);
-    const waveAmp = this.randRange(4.5, 9.5) * (this.rng() < 0.5 ? 1 : -1);
+    const waveAmp = this.randRange(0, 1.8) * (this.rng() < 0.5 ? 1 : -1);
 
     let sign = this.rng() < 0.5 ? 1 : -1;
     if (startYaw > THREE.MathUtils.degToRad(24)) sign = -1;
@@ -1449,19 +1469,17 @@ export class EndlessTrackManager {
     const yaw2 = clampYaw(yaw1 - sign * swing2);
     const exitYaw = clampYaw(yaw2 + sign * THREE.MathUtils.degToRad(this.randRange(16, 34)));
 
-    const bankMag = this.randRange(9, 17);
-    const bank1 = -sign * bankMag;
-    const bank2 = sign * bankMag;
     const segStep = this.randRange(35, 42);
 
-    cur.step(32, 0.5 * (startYaw + yaw1), clampElev(startPos.y + waveAmp * 0.45), midHW, bank1 * 0.5, true, true);
-    cur.step(segStep, yaw1, clampElev(midY + waveAmp), midHW, bank1, true, true);
+    // Zero banking across S-chicane to completely eliminate sudden left-right roll snaps
+    cur.step(32, 0.5 * (startYaw + yaw1), clampElev(startPos.y + waveAmp * 0.45), midHW, 0, true, true);
+    cur.step(segStep, yaw1, clampElev(midY + waveAmp), midHW, 0, true, true);
     cur.step(segStep, 0.5 * (yaw1 + yaw2), clampElev(midY + waveAmp * 0.25), midHW, 0, true, true);
-    cur.step(segStep, yaw2, clampElev(midY - waveAmp * 0.7), endHW, bank2, true, true);
-    cur.step(segStep - 2, 0.5 * (yaw2 + exitYaw), clampElev(endY - waveAmp * 0.25), endHW, bank2 * 0.5, true, true);
+    cur.step(segStep, yaw2, clampElev(midY - waveAmp * 0.7), endHW, 0, true, true);
+    cur.step(segStep - 2, 0.5 * (yaw2 + exitYaw), clampElev(endY - waveAmp * 0.25), endHW, 0, true, true);
     cur.step(34, exitYaw, endY, endHW, 0, false, true);
     cur.step(28, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     const boostRanges: [number, number][] =
       this.rng() < 0.5 ? [[0.74, 0.84]] : [[0.1, 0.2]];
@@ -1560,8 +1578,10 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const endY = this.chooseTargetElevation(startPos.y);
-    const bowlShift = this.randRange(-7.0, 5.0);
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startPos.y + this.randRange(-4.0, 4.0), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
+    const bowlShift = this.randRange(-2.5, 2.5);
     const bowlApexY = clampElev(0.5 * (startPos.y + endY) + bowlShift);
     const apexHW = Math.min(13.2, Math.max(startHW, endHW) * this.randRange(1.2, 1.3));
 
@@ -1571,21 +1591,21 @@ export class EndlessTrackManager {
     else approachSide = this.rng() < 0.5 ? 1 : -1;
 
     const turnSign = -approachSide;
-    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(42, 60));
+    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(36, 52));
     const entryYaw = clampYaw(
       approachSide > 0
         ? Math.max(startYaw, desiredEntryMag)
         : Math.min(startYaw, -desiredEntryMag)
     );
-    const sweepRad = THREE.MathUtils.degToRad(this.randRange(84, 116));
+    const sweepRad = THREE.MathUtils.degToRad(this.randRange(72, 96));
     const exitYaw = clampYaw(entryYaw + turnSign * sweepRad);
     const maxBank = -turnSign * this.randRange(26, 36);
-    const bowlStep = this.randRange(34, 41);
+    const bowlStep = this.randRange(40, 46);
 
-    cur.step(34, 0.5 * (startYaw + entryYaw), startPos.y, startHW, maxBank * 0.2, false, true);
-    cur.step(34, entryYaw, clampElev(0.5 * (startPos.y + bowlApexY)), apexHW * 0.96, maxBank * 0.55, true, true);
+    cur.step(36, 0.5 * (startYaw + entryYaw), startPos.y, startHW, maxBank * 0.2, false, true);
+    cur.step(38, entryYaw, clampElev(THREE.MathUtils.lerp(startPos.y, bowlApexY, 0.4)), apexHW * 0.96, maxBank * 0.55, true, true);
 
-    const bowlSteps = 5;
+    const bowlSteps = 6;
     for (let i = 1; i <= bowlSteps; i++) {
       const f = i / bowlSteps;
       const yw = THREE.MathUtils.lerp(entryYaw, exitYaw, f);
@@ -1601,8 +1621,9 @@ export class EndlessTrackManager {
       cur.step(bowlStep, yw, clampElev(yVal), hwVal, maxBank * (0.25 + 0.75 * bankProfile), true, true);
     }
 
-    cur.step(32, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.step(36, exitYaw, endY, endHW, maxBank * 0.15, false, true);
+    cur.step(30, exitYaw, endY, endHW, 0, false, true);
+    cur.addLeadOut(endHW, cur.y);
 
     const boostRanges: [number, number][] =
       this.rng() < 0.35
@@ -1649,10 +1670,10 @@ export class EndlessTrackManager {
     cur0.step(28, 0.5 * (startYaw + jumpYaw), 0.5 * (startPos.y + launchBaseY), startHW, 0, false, true);
     cur0.step(28, jumpYaw, launchBaseY, endHW, 0, false, true);
     cur0.step(26, jumpYaw, launchBaseY, endHW, 0, false, true);
-    // Upward takeoff lip (~13°–15° pitch)
-    cur0.step(24, jumpYaw, launchBaseY + rampLift * 0.18, endHW * 1.05, 0, false, true);
-    cur0.step(22, jumpYaw, launchBaseY + rampLift * 0.54, endHW * 1.1, 0, false, true);
-    cur0.step(20, jumpYaw, launchBaseY + rampLift, endHW * 1.16, 0, false, true);
+    // Upward takeoff lip (~13°–15° pitch, explicitly allowed to exceed gentle slope cap)
+    cur0.step(24, jumpYaw, launchBaseY + rampLift * 0.18, endHW * 1.05, 0, false, true, true);
+    cur0.step(22, jumpYaw, launchBaseY + rampLift * 0.54, endHW * 1.1, 0, false, true, true);
+    cur0.step(20, jumpYaw, launchBaseY + rampLift, endHW * 1.16, 0, false, true, true);
 
     const takeoffEndPos = cur0.getPos();
     const takeoffY = takeoffEndPos.y;
@@ -1709,10 +1730,11 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const endY = this.chooseTargetElevation(startPos.y);
+    // Monotonic gentle elevation change (<= 4m total) inside tunnel to prevent airborne roof collisions
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startPos.y + this.randRange(-3.8, 3.8), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
     const midHW = 0.5 * (startHW + endHW);
-    const dipY = clampElev(Math.min(startPos.y, endY) - this.randRange(4.5, 9.5));
-    const crestY = clampElev(Math.max(startPos.y, endY) + this.randRange(4.0, 9.0));
 
     let sign = this.rng() < 0.5 ? 1 : -1;
     if (startYaw > THREE.MathUtils.degToRad(22)) sign = -1;
@@ -1722,13 +1744,13 @@ export class EndlessTrackManager {
     const exitYaw = clampYaw(sweepYaw - sign * THREE.MathUtils.degToRad(this.randRange(8, 24)));
     const bankDeg = -sign * this.randRange(10, 18);
 
-    cur.step(36, 0.5 * (startYaw + sweepYaw), clampElev(0.5 * (startPos.y + dipY)), midHW, bankDeg * 0.4, false, true);
-    cur.step(42, sweepYaw, dipY, midHW, bankDeg, false, true);
-    cur.step(44, sweepYaw, clampElev(0.5 * (dipY + crestY)), midHW, bankDeg, false, true);
-    cur.step(44, 0.5 * (sweepYaw + exitYaw), crestY, endHW, bankDeg * 0.6, false, true);
-    cur.step(40, exitYaw, clampElev(0.5 * (crestY + endY)), endHW, 0, false, true);
+    cur.step(36, 0.5 * (startYaw + sweepYaw), THREE.MathUtils.lerp(startPos.y, endY, 0.14), midHW, bankDeg * 0.4, false, true);
+    cur.step(42, sweepYaw, THREE.MathUtils.lerp(startPos.y, endY, 0.34), midHW, bankDeg, false, true);
+    cur.step(44, sweepYaw, THREE.MathUtils.lerp(startPos.y, endY, 0.56), midHW, bankDeg, false, true);
+    cur.step(44, 0.5 * (sweepYaw + exitYaw), THREE.MathUtils.lerp(startPos.y, endY, 0.78), endHW, bankDeg * 0.6, false, true);
+    cur.step(40, exitYaw, THREE.MathUtils.lerp(startPos.y, endY, 0.94), endHW, 0, false, true);
     cur.step(34, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     const boostStart = this.randRange(0.32, 0.42);
     return {
@@ -1756,25 +1778,27 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const endY = this.chooseTargetElevation(startPos.y);
+    // Monotonic gentle elevation change (<= 4m total) inside dome to prevent airborne roof collisions
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startPos.y + this.randRange(-3.8, 3.8), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
     const domeHW = Math.min(12.4, Math.max(startHW, endHW) * this.randRange(1.1, 1.18));
-    const elevLift = this.randRange(-5.0, 9.0);
 
     let sign = this.rng() < 0.5 ? 1 : -1;
     if (startYaw > THREE.MathUtils.degToRad(14)) sign = -1;
     else if (startYaw < -THREE.MathUtils.degToRad(14)) sign = 1;
 
-    const totalTurn = THREE.MathUtils.degToRad(this.randRange(54, 90));
+    const totalTurn = THREE.MathUtils.degToRad(this.randRange(54, 86));
     const exitYaw = clampYaw(startYaw + sign * totalTurn);
     const maxBank = -sign * this.randRange(19, 28);
 
-    cur.step(34, THREE.MathUtils.lerp(startYaw, exitYaw, 0.14), clampElev(startPos.y + elevLift * 0.35), domeHW, maxBank * 0.45, true, true);
-    cur.step(40, THREE.MathUtils.lerp(startYaw, exitYaw, 0.36), clampElev(startPos.y + elevLift * 0.85), domeHW, maxBank, true, true);
-    cur.step(42, THREE.MathUtils.lerp(startYaw, exitYaw, 0.62), clampElev(0.5 * (startPos.y + endY) + elevLift), domeHW, maxBank, true, true);
-    cur.step(42, THREE.MathUtils.lerp(startYaw, exitYaw, 0.86), clampElev(endY + elevLift * 0.35), domeHW * 0.95, maxBank * 0.65, true, true);
+    cur.step(36, THREE.MathUtils.lerp(startYaw, exitYaw, 0.14), THREE.MathUtils.lerp(startPos.y, endY, 0.15), domeHW, maxBank * 0.45, true, true);
+    cur.step(40, THREE.MathUtils.lerp(startYaw, exitYaw, 0.36), THREE.MathUtils.lerp(startPos.y, endY, 0.38), domeHW, maxBank, true, true);
+    cur.step(42, THREE.MathUtils.lerp(startYaw, exitYaw, 0.62), THREE.MathUtils.lerp(startPos.y, endY, 0.64), domeHW, maxBank, true, true);
+    cur.step(42, THREE.MathUtils.lerp(startYaw, exitYaw, 0.86), THREE.MathUtils.lerp(startPos.y, endY, 0.88), domeHW * 0.95, maxBank * 0.65, true, true);
     cur.step(38, exitYaw, endY, endHW, 0, true, true);
     cur.step(32, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     return {
       sections: [
@@ -1876,68 +1900,67 @@ export class EndlessTrackManager {
     cur.addLeadIn(startHW);
 
     const numWaves = this.rng() < 0.5 ? 2 : 3;
-    const dropAmp = this.randRange(11, 17.5); // 10–18m dramatic vertical drops
+    const dropAmp = this.randRange(7.0, 10.5); // Smooth flowing 7~10.5m undulations
+    const waveStep = this.randRange(54, 62);
     const midHW = 0.5 * (startHW + endHW);
 
     // Keep baseline high enough so troughs stay cleanly above MIN_ELEVATION_Y (12m)
-    const highBase = THREE.MathUtils.clamp(startPos.y, 26, 48);
+    const highBase = THREE.MathUtils.clamp(startPos.y, 24, 48);
     const weaveSign = this.rng() < 0.5 ? 1 : -1;
-    const weaveAmp = THREE.MathUtils.degToRad(this.randRange(11, 20));
-    const exitYaw = clampYaw(startYaw * 0.8 + weaveSign * THREE.MathUtils.degToRad(this.randRange(-10, 10)));
+    const weaveAmp = THREE.MathUtils.degToRad(this.randRange(9, 16));
+    const exitYaw = clampYaw(startYaw * 0.8 + weaveSign * THREE.MathUtils.degToRad(this.randRange(-8, 8)));
     const endY = THREE.MathUtils.clamp(
-      highBase + this.randRange(-6, 6),
+      highBase + this.randRange(-4, 4),
       TARGET_MIN_Y + 4,
       TARGET_MAX_Y - 4
     );
 
-    const boostRanges: [number, number][] = [];
+    // Gentle ease-in transition step so flat-to-hill pitch change never scrapes chassis
+    const entryMidY = clampElev(startPos.y + (highBase + dropAmp * 0.45 - startPos.y) * 0.45);
+    cur.step(40, startYaw, entryMidY, midHW, 0, false, true);
 
     if (numWaves === 2) {
-      const peak1 = clampElev(Math.max(startPos.y + 6, highBase + dropAmp * 0.55));
+      const peak1 = clampElev(highBase + dropAmp * 0.5);
       const trough1 = clampElev(peak1 - dropAmp);
-      const peak2 = clampElev(trough1 + dropAmp * this.randRange(0.92, 1.08));
-      const trough2 = clampElev(peak2 - dropAmp * this.randRange(0.88, 1.02));
+      const peak2 = clampElev(trough1 + dropAmp * this.randRange(0.92, 1.05));
+      const trough2 = clampElev(peak2 - dropAmp * this.randRange(0.85, 1.0));
 
       const y1 = clampYaw(startYaw + weaveSign * weaveAmp);
       const y2 = clampYaw(startYaw - weaveSign * weaveAmp);
 
-      cur.step(46, y1, peak1, midHW, -weaveSign * 5, true, true);
-      cur.step(48, startYaw, trough1, midHW, 0, true, true);
-      cur.step(48, y2, peak2, endHW, weaveSign * 6, true, true);
-      cur.step(48, exitYaw, trough2, endHW, 0, true, true);
-      cur.step(44, exitYaw, endY, endHW, 0, false, true);
-      cur.step(28, exitYaw, endY, endHW, 0, false, true);
-
-      boostRanges.push([0.33, 0.44], [0.65, 0.76]);
+      cur.step(waveStep, y1, peak1, midHW, 0, true, true);
+      cur.step(waveStep, startYaw, trough1, midHW, 0, true, true);
+      cur.step(waveStep, y2, peak2, endHW, 0, true, true);
+      cur.step(waveStep, exitYaw, trough2, endHW, 0, true, true);
+      cur.step(48, exitYaw, clampElev(0.5 * (cur.y + endY)), endHW, 0, false, true);
+      cur.step(38, exitYaw, endY, endHW, 0, false, true);
     } else {
-      const peak1 = clampElev(Math.max(startPos.y + 5, highBase + dropAmp * 0.5));
+      const peak1 = clampElev(highBase + dropAmp * 0.48);
       const trough1 = clampElev(peak1 - dropAmp);
-      const peak2 = clampElev(trough1 + dropAmp * this.randRange(0.9, 1.06));
-      const trough2 = clampElev(peak2 - dropAmp * this.randRange(0.9, 1.04));
-      const peak3 = clampElev(trough2 + dropAmp * this.randRange(0.75, 0.95));
+      const peak2 = clampElev(trough1 + dropAmp * this.randRange(0.9, 1.04));
+      const trough2 = clampElev(peak2 - dropAmp * this.randRange(0.88, 1.02));
+      const peak3 = clampElev(trough2 + dropAmp * this.randRange(0.72, 0.9));
 
       const y1 = clampYaw(startYaw + weaveSign * weaveAmp * 0.85);
       const y2 = clampYaw(startYaw - weaveSign * weaveAmp * 0.9);
       const y3 = clampYaw(startYaw + weaveSign * weaveAmp * 0.65);
 
-      cur.step(40, y1, peak1, midHW, -weaveSign * 4, true, true);
-      cur.step(40, startYaw, trough1, midHW, 0, true, true);
-      cur.step(42, y2, peak2, midHW, weaveSign * 5, true, true);
-      cur.step(40, startYaw, trough2, endHW, 0, true, true);
-      cur.step(42, y3, peak3, endHW, -weaveSign * 4, true, true);
-      cur.step(42, exitYaw, endY, endHW, 0, false, true);
-      cur.step(26, exitYaw, endY, endHW, 0, false, true);
-
-      boostRanges.push([0.25, 0.34], [0.53, 0.62]);
+      cur.step(waveStep, y1, peak1, midHW, 0, true, true);
+      cur.step(waveStep, startYaw, trough1, midHW, 0, true, true);
+      cur.step(waveStep, y2, peak2, midHW, 0, true, true);
+      cur.step(waveStep, startYaw, trough2, endHW, 0, true, true);
+      cur.step(waveStep, y3, peak3, endHW, 0, true, true);
+      cur.step(48, exitYaw, clampElev(0.5 * (cur.y + endY)), endHW, 0, false, true);
+      cur.step(38, exitYaw, endY, endHW, 0, false, true);
     }
 
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     return {
       sections: [
         {
           nodes: cur.nodes,
-          boostRanges,
+          boostRanges: [], // No boosts on rollercoaster hills/valleys
           checkpointTs: [{ t: 0.9, index: chunkIdx + 1 }],
         },
       ],
@@ -1957,8 +1980,10 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const endY = this.chooseTargetElevation(startPos.y);
-    const apexLift = this.randRange(4.0, 9.5);
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startPos.y + this.randRange(-3.5, 3.5), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
+    const apexLift = this.randRange(0, 4.0);
     const apexY = clampElev(Math.max(startPos.y, endY) + apexLift);
     const apexHW = Math.min(13.4, Math.max(startHW, endHW) * 1.26);
 
@@ -1968,43 +1993,45 @@ export class EndlessTrackManager {
     else approachSide = this.rng() < 0.5 ? 1 : -1;
 
     const turnSign = -approachSide;
-    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(44, 62));
+    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(34, 48));
     const entryYaw = clampYaw(
       approachSide > 0
         ? Math.max(startYaw, desiredEntryMag)
         : Math.min(startYaw, -desiredEntryMag)
     );
-    const sweepRad = THREE.MathUtils.degToRad(this.randRange(88, 118));
+    const sweepRad = THREE.MathUtils.degToRad(this.randRange(65, 88));
     const exitYaw = clampYaw(entryYaw + turnSign * sweepRad);
-    const peakBankMag = this.randRange(40, 48); // High-speed 40°~48° wallride sweeper
+    const peakBankMag = this.randRange(36, 46); // High-speed wide-radius 36°~46° sweeper
     const maxBank = -turnSign * peakBankMag;
 
-    // Fast boosted entry easing onto the 40°~48° banking
-    cur.step(36, 0.5 * (startYaw + entryYaw), startPos.y, startHW, maxBank * 0.18, false, true);
-    cur.step(36, entryYaw, clampElev(THREE.MathUtils.lerp(startPos.y, apexY, 0.35)), apexHW * 0.96, maxBank * 0.55, true, true);
+    // 2-step smooth banking ease-in with straight boosted entry
+    cur.step(38, 0.5 * (startYaw + entryYaw), startPos.y, startHW, maxBank * 0.22, false, true);
+    cur.step(40, entryYaw, clampElev(THREE.MathUtils.lerp(startPos.y, apexY, 0.35)), apexHW * 0.96, maxBank * 0.62, true, true);
 
-    const steps = 6;
-    const arcStep = this.randRange(34, 39);
+    // Wide-radius 7-step arc (~220m~275m radius)
+    const steps = 7;
+    const arcStep = this.randRange(44, 48);
     for (let i = 1; i <= steps; i++) {
       const f = i / steps;
       const yw = THREE.MathUtils.lerp(entryYaw, exitYaw, f);
-      // Plateau near peak bank across the heart of the sweeper (f in 0.25..0.75)
       const sinP = Math.sin(f * Math.PI);
-      const bankFactor = Math.min(1, sinP * 1.18);
+      const bankFactor = Math.min(1, 0.35 + sinP * 0.85);
       const yVal =
         f <= 0.5
-          ? THREE.MathUtils.lerp(startPos.y, apexY, Math.sin(f * Math.PI))
-          : THREE.MathUtils.lerp(endY, apexY, Math.sin(f * Math.PI));
+          ? THREE.MathUtils.lerp(startPos.y, apexY, sinP)
+          : THREE.MathUtils.lerp(endY, apexY, sinP);
       const hwVal = THREE.MathUtils.lerp(
         f <= 0.5 ? startHW : endHW,
         apexHW,
-        Math.sin(f * Math.PI)
+        sinP
       );
       cur.step(arcStep, yw, clampElev(yVal), hwVal, maxBank * bankFactor, true, true);
     }
 
-    cur.step(34, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    // 2-step smooth banking ease-out onto straight exit
+    cur.step(40, exitYaw, clampElev(THREE.MathUtils.lerp(cur.y, endY, 0.65)), endHW * 1.04, maxBank * 0.35, true, true);
+    cur.step(36, exitYaw, endY, endHW, 0, false, true);
+    cur.addLeadOut(endHW, cur.y);
 
     return {
       sections: [
@@ -2030,11 +2057,12 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    const dropMag = this.randRange(16, 24); // 16–24m continuous turning descent
+    const dropMag = this.randRange(12, 18); // Smooth 12–18m continuous turning descent
     const needsClimb = startPos.y < dropMag + TARGET_MIN_Y + 2;
+    const climbDelta = this.randRange(10, 14);
     const diveStartY = needsClimb
-      ? clampElev(Math.max(startPos.y + this.randRange(14, 22), dropMag + TARGET_MIN_Y + 4))
-      : clampElev(startPos.y + this.randRange(0, 4));
+      ? clampElev(startPos.y + climbDelta)
+      : clampElev(startPos.y + this.randRange(0, 3));
     const endY = clampElev(Math.max(TARGET_MIN_Y, diveStartY - dropMag));
     const midHW = 0.5 * (startHW + endHW);
 
@@ -2044,21 +2072,22 @@ export class EndlessTrackManager {
     else approachSide = this.rng() < 0.5 ? 1 : -1;
 
     const turnSign = -approachSide;
-    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(38, 56));
+    const desiredEntryMag = THREE.MathUtils.degToRad(this.randRange(38, 54));
     const entryYaw = clampYaw(
       approachSide > 0
         ? Math.max(startYaw, desiredEntryMag)
         : Math.min(startYaw, -desiredEntryMag)
     );
-    const sweepRad = THREE.MathUtils.degToRad(this.randRange(76, 114));
+    const sweepRad = THREE.MathUtils.degToRad(this.randRange(76, 108));
     const exitYaw = clampYaw(entryYaw + turnSign * sweepRad);
     const bankMag = this.randRange(24, 34);
     const maxBank = -turnSign * bankMag;
 
-    // If starting low, smoothly climb onto the dive overlook first
+    // If starting low, smoothly climb +10m~+14m over 3 steps (no sharp uphill kink)
     if (needsClimb) {
-      cur.step(38, 0.5 * (startYaw + entryYaw), clampElev(0.5 * (startPos.y + diveStartY)), midHW, 0, false, true);
-      cur.step(38, entryYaw, diveStartY, midHW, maxBank * 0.35, true, true);
+      cur.step(34, THREE.MathUtils.lerp(startYaw, entryYaw, 0.3), clampElev(THREE.MathUtils.lerp(startPos.y, diveStartY, 0.28)), midHW, 0, false, true);
+      cur.step(36, THREE.MathUtils.lerp(startYaw, entryYaw, 0.68), clampElev(THREE.MathUtils.lerp(startPos.y, diveStartY, 0.68)), midHW, maxBank * 0.2, true, true);
+      cur.step(36, entryYaw, diveStartY, midHW, maxBank * 0.45, true, true);
     } else {
       cur.step(34, 0.5 * (startYaw + entryYaw), clampElev(0.5 * (startPos.y + diveStartY)), midHW, maxBank * 0.25, true, true);
       cur.step(32, entryYaw, diveStartY, midHW, maxBank * 0.5, true, true);
@@ -2066,7 +2095,7 @@ export class EndlessTrackManager {
 
     // Continuous corkscrew descending spiral
     const diveSteps = 5;
-    const stepLen = this.randRange(33, 38);
+    const stepLen = this.randRange(36, 42);
     for (let i = 1; i <= diveSteps; i++) {
       const f = i / diveSteps;
       const yw = THREE.MathUtils.lerp(entryYaw, exitYaw, f);
@@ -2076,9 +2105,9 @@ export class EndlessTrackManager {
       cur.step(stepLen, yw, clampElev(yVal), hwVal, maxBank * (0.3 + 0.7 * bankWeight), true, true);
     }
 
-    cur.step(34, exitYaw, endY, endHW, 0, false, true);
-    cur.step(26, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.step(36, exitYaw, endY, endHW, 0, false, true);
+    cur.step(28, exitYaw, endY, endHW, 0, false, true);
+    cur.addLeadOut(endHW, cur.y);
 
     const boostRanges: [number, number][] = needsClimb
       ? [[0.08, 0.22]]
@@ -2108,43 +2137,43 @@ export class EndlessTrackManager {
     const cur = new PathCursor(startPos, startYaw, startHW);
     cur.addLeadIn(startHW);
 
-    // Climb to dramatic high-altitude ridge (46m ~ 64m)
-    const ridgeY = clampElev(Math.max(startPos.y + this.randRange(10, 18), this.randRange(46, 62)));
-    const endY = THREE.MathUtils.clamp(
-      ridgeY - this.randRange(8, 16),
-      TARGET_MIN_Y + 6,
-      TARGET_MAX_Y
+    // Smooth 3-step relative climb onto elevated ridge (no harsh jump from low altitude)
+    const climbMag = this.randRange(10, 14);
+    const ridgeY = clampElev(startPos.y + climbMag);
+    const endY = clampElev(
+      THREE.MathUtils.clamp(ridgeY - this.randRange(6, 11), TARGET_MIN_Y + 4, TARGET_MAX_Y)
     );
 
     let sign = this.rng() < 0.5 ? 1 : -1;
     if (startYaw > THREE.MathUtils.degToRad(24)) sign = -1;
     else if (startYaw < -THREE.MathUtils.degToRad(24)) sign = 1;
 
-    const ridgeYaw1 = clampYaw(startYaw + sign * THREE.MathUtils.degToRad(this.randRange(12, 22)));
-    const ridgeYaw2 = clampYaw(ridgeYaw1 - sign * THREE.MathUtils.degToRad(this.randRange(18, 30)));
-    const exitYaw = clampYaw(ridgeYaw2 + sign * THREE.MathUtils.degToRad(this.randRange(6, 14)));
+    const ridgeYaw1 = clampYaw(startYaw + sign * THREE.MathUtils.degToRad(this.randRange(10, 18)));
+    const ridgeYaw2 = clampYaw(ridgeYaw1 - sign * THREE.MathUtils.degToRad(this.randRange(14, 24)));
+    const exitYaw = clampYaw(ridgeYaw2 + sign * THREE.MathUtils.degToRad(this.randRange(6, 12)));
     const ridgeHW = Math.max(6.2, endHW * 0.96);
 
-    // Walled climb onto the sky ridge
-    cur.step(40, startYaw, clampElev(THREE.MathUtils.lerp(startPos.y, ridgeY, 0.55)), startHW, 0, false, true);
-    cur.step(38, ridgeYaw1, ridgeY, Math.max(ridgeHW, endHW), 0, true, true);
+    // 3-step walled smooth climb onto the sky ridge
+    cur.step(36, startYaw, clampElev(THREE.MathUtils.lerp(startPos.y, ridgeY, 0.28)), startHW, 0, false, true);
+    cur.step(36, THREE.MathUtils.lerp(startYaw, ridgeYaw1, 0.5), clampElev(THREE.MathUtils.lerp(startPos.y, ridgeY, 0.68)), Math.max(ridgeHW, endHW), 0, true, true);
+    cur.step(36, ridgeYaw1, ridgeY, Math.max(ridgeHW, endHW), 0, true, true);
 
-    // Exposed high-altitude ridge mid-section: hasWall = false, hasCurb = true!
-    cur.step(42, ridgeYaw1, clampElev(ridgeY + 2.0), ridgeHW, -sign * 4, true, false);
-    cur.step(44, 0.5 * (ridgeYaw1 + ridgeYaw2), clampElev(ridgeY + 2.5), ridgeHW, 0, true, false);
-    cur.step(44, ridgeYaw2, ridgeY, ridgeHW, sign * 4, true, false);
+    // Exposed high-altitude ridge mid-section: hasWall = false, hasCurb = true, bankDeg = 0!
+    cur.step(42, ridgeYaw1, clampElev(ridgeY + 1.0), ridgeHW, 0, true, false);
+    cur.step(44, 0.5 * (ridgeYaw1 + ridgeYaw2), clampElev(ridgeY + 1.2), ridgeHW, 0, true, false);
+    cur.step(44, ridgeYaw2, ridgeY, ridgeHW, 0, true, false);
 
-    // Re-engage guardrails smoothly and descend to exit straight
-    cur.step(40, exitYaw, clampElev(THREE.MathUtils.lerp(ridgeY, endY, 0.55)), endHW, 0, true, true);
+    // Re-engage guardrails smoothly and descend over 2 steps to exit straight
+    cur.step(38, exitYaw, clampElev(THREE.MathUtils.lerp(ridgeY, endY, 0.52)), endHW, 0, true, true);
     cur.step(36, exitYaw, endY, endHW, 0, false, true);
     cur.step(26, exitYaw, endY, endHW, 0, false, true);
-    cur.addLeadOut(endHW, endY);
+    cur.addLeadOut(endHW, cur.y);
 
     return {
       sections: [
         {
           nodes: cur.nodes,
-          boostRanges: [[this.randRange(0.26, 0.34), this.randRange(0.42, 0.5)]],
+          boostRanges: [[this.randRange(0.28, 0.36), this.randRange(0.44, 0.52)]], // Preserved sky_ridge boost pad
           checkpointTs: [{ t: 0.9, index: chunkIdx + 1 }],
         },
       ],
@@ -2165,16 +2194,20 @@ export class EndlessTrackManager {
     const fwd = yawToForward(splitYaw);
     const right = yawToRight(splitYaw);
     const startY = clampElev(startPos.y);
-    const endY = this.chooseTargetElevation(startY);
+    // Gentle elevation transition within ±4m across the split chunk
+    const endY = clampElev(
+      THREE.MathUtils.clamp(startY + this.randRange(-3.5, 3.5), TARGET_MIN_Y, TARGET_MAX_Y)
+    );
 
     // Deterministic left/right mirror: +1 = aggressive shortcut on right, -1 = on left
     const aggSide = this.rng() < 0.5 ? 1 : -1;
     const safeSide = -aggSide;
 
-    const wideHW = Math.max(startHW * 1.55, endHW * 1.55, 14.5);
     const safeHW = Math.max(7.6, endHW * 1.05);
     const aggHW = Math.max(5.4, endHW * 0.72);
-    const branchSpan = this.randRange(162, 178); // 150~180m parallel dual routes
+    // Strict width alignment: entry/exit platform halfWidth === safeHW + aggHW (zero overlap!)
+    const wideHW = safeHW + aggHW;
+    const branchSpan = this.randRange(168, 182);
 
     // Section 0: Wide straight split-approach deck so fork is clearly visible ahead
     const entryCur = new PathCursor(startPos, splitYaw, startHW);
@@ -2194,71 +2227,69 @@ export class EndlessTrackManager {
       splitOrigin.z + fwd.z * along + right.z * lat,
     ];
 
-    // Section 1 (Parallel Safe Branch): wider, full guardrails, sweeping outer arc
-    const safeStartLat = safeSide * Math.max(5.5, wideHW - safeHW);
-    const safeOuterLat = safeSide * this.randRange(26, 33);
-    const safeBank = -safeSide * this.randRange(9, 14);
-    const safeMidY = clampElev(0.5 * (startY + endY) + this.randRange(-2.5, 3.5));
+    // Strict zero-overlap lateral starts:
+    // Safe outer edge = safeSide * (aggHW + safeHW) = safeSide * wideHW; inner edge = safeSide * (aggHW - safeHW)
+    // Agg outer edge  = aggSide  * (safeHW + aggHW) = aggSide  * wideHW; inner edge = aggSide  * (safeHW - aggHW)
+    const safeStartLat = safeSide * aggHW;
+    const aggStartLat = aggSide * safeHW;
+
+    // By along = 28m (and branchSpan - 28m), branches separate cleanly so inner edges have >= 5m air gap
+    const safeLat28 = safeStartLat + safeSide * 3.2;
+    const aggLat28 = aggStartLat + aggSide * 2.4;
+
+    // Section 1 (Parallel Safe Branch): wider, outer sweeping arc, walls ONLY once >= 28m clear of fork/merge
+    const safeOuterLat = safeStartLat + safeSide * this.randRange(19, 25);
+    const safeBank = -safeSide * this.randRange(9, 13);
+    const safeMidY = clampElev(0.5 * (startY + endY) + this.randRange(-1.2, 1.2));
 
     const safeNodes: TrackControlNode[] = [
       { pos: makeBranchPoint(0, safeStartLat, startY), halfWidth: safeHW, bankDeg: 0, hasCurb: false, hasWall: false },
-      { pos: makeBranchPoint(12, safeStartLat, startY), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(14, THREE.MathUtils.lerp(safeStartLat, safeLat28, 0.45), THREE.MathUtils.lerp(startY, safeMidY, 0.12)), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: false },
+      { pos: makeBranchPoint(28, safeLat28, THREE.MathUtils.lerp(startY, safeMidY, 0.28)), halfWidth: safeHW, bankDeg: safeBank * 0.3, hasCurb: true, hasWall: true },
       {
-        pos: makeBranchPoint(branchSpan * 0.25, THREE.MathUtils.lerp(safeStartLat, safeOuterLat, 0.72), THREE.MathUtils.lerp(startY, safeMidY, 0.6)),
+        pos: makeBranchPoint(branchSpan * 0.32, THREE.MathUtils.lerp(safeLat28, safeOuterLat, 0.72), THREE.MathUtils.lerp(startY, safeMidY, 0.72)),
         halfWidth: safeHW * 1.04,
-        bankDeg: safeBank * 0.7,
+        bankDeg: safeBank * 0.75,
         hasCurb: true,
         hasWall: true,
       },
       {
         pos: makeBranchPoint(branchSpan * 0.5, safeOuterLat, safeMidY),
-        halfWidth: safeHW * 1.08,
+        halfWidth: safeHW * 1.06,
         bankDeg: safeBank,
         hasCurb: true,
         hasWall: true,
       },
       {
-        pos: makeBranchPoint(branchSpan * 0.75, THREE.MathUtils.lerp(safeStartLat, safeOuterLat, 0.72), THREE.MathUtils.lerp(safeMidY, endY, 0.6)),
+        pos: makeBranchPoint(branchSpan * 0.68, THREE.MathUtils.lerp(safeLat28, safeOuterLat, 0.72), THREE.MathUtils.lerp(safeMidY, endY, 0.28)),
         halfWidth: safeHW * 1.04,
-        bankDeg: safeBank * 0.7,
+        bankDeg: safeBank * 0.75,
         hasCurb: true,
         hasWall: true,
       },
-      { pos: makeBranchPoint(branchSpan - 12, safeStartLat, endY), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(branchSpan - 28, safeLat28, THREE.MathUtils.lerp(safeMidY, endY, 0.72)), halfWidth: safeHW, bankDeg: safeBank * 0.3, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(branchSpan - 14, THREE.MathUtils.lerp(safeStartLat, safeLat28, 0.45), THREE.MathUtils.lerp(safeMidY, endY, 0.88)), halfWidth: safeHW, bankDeg: 0, hasCurb: true, hasWall: false },
       { pos: makeBranchPoint(branchSpan, safeStartLat, endY), halfWidth: safeHW, bankDeg: 0, hasCurb: false, hasWall: false },
     ];
 
-    // Section 2 (Parallel Aggressive Shortcut): straighter, narrower, unguarded mid-section + curbs + exit boost
-    const aggStartLat = aggSide * Math.max(6.2, wideHW - aggHW - 0.5);
-    const aggMidLat = aggSide * this.randRange(12.5, 15.5);
-    const aggMidY = clampElev(0.5 * (startY + endY) + this.randRange(1.5, 4.5));
+    // Section 2 (Parallel Aggressive Shortcut): straighter, narrower, unguarded + curbs + exit boost (zero crossing walls)
+    const aggMidLat = aggLat28 + aggSide * this.randRange(2.5, 4.5);
+    const aggMidY = clampElev(0.5 * (startY + endY) + this.randRange(-1.0, 1.5));
 
     const aggNodes: TrackControlNode[] = [
-      { pos: makeBranchPoint(0, aggStartLat, startY), halfWidth: aggHW * 1.08, bankDeg: 0, hasCurb: false, hasWall: false },
-      { pos: makeBranchPoint(12, aggStartLat, startY), halfWidth: aggHW * 1.04, bankDeg: 0, hasCurb: true, hasWall: true },
+      { pos: makeBranchPoint(0, aggStartLat, startY), halfWidth: aggHW, bankDeg: 0, hasCurb: false, hasWall: false },
+      { pos: makeBranchPoint(14, THREE.MathUtils.lerp(aggStartLat, aggLat28, 0.45), THREE.MathUtils.lerp(startY, aggMidY, 0.15)), halfWidth: aggHW, bankDeg: 0, hasCurb: true, hasWall: false },
+      { pos: makeBranchPoint(28, aggLat28, THREE.MathUtils.lerp(startY, aggMidY, 0.32)), halfWidth: aggHW, bankDeg: 0, hasCurb: true, hasWall: false },
       {
-        pos: makeBranchPoint(branchSpan * 0.3, aggMidLat, THREE.MathUtils.lerp(startY, aggMidY, 0.7)),
+        pos: makeBranchPoint(branchSpan * 0.5, aggMidLat, aggMidY),
         halfWidth: aggHW,
         bankDeg: 0,
         hasCurb: true,
         hasWall: false,
       },
-      {
-        pos: makeBranchPoint(branchSpan * 0.52, aggMidLat, aggMidY),
-        halfWidth: aggHW,
-        bankDeg: 0,
-        hasCurb: true,
-        hasWall: false,
-      },
-      {
-        pos: makeBranchPoint(branchSpan * 0.74, aggMidLat, THREE.MathUtils.lerp(aggMidY, endY, 0.7)),
-        halfWidth: aggHW,
-        bankDeg: 0,
-        hasCurb: true,
-        hasWall: false,
-      },
-      { pos: makeBranchPoint(branchSpan - 12, aggStartLat, endY), halfWidth: aggHW * 1.04, bankDeg: 0, hasCurb: true, hasWall: true },
-      { pos: makeBranchPoint(branchSpan, aggStartLat, endY), halfWidth: aggHW * 1.08, bankDeg: 0, hasCurb: false, hasWall: false },
+      { pos: makeBranchPoint(branchSpan - 28, aggLat28, THREE.MathUtils.lerp(aggMidY, endY, 0.68)), halfWidth: aggHW, bankDeg: 0, hasCurb: true, hasWall: false },
+      { pos: makeBranchPoint(branchSpan - 14, THREE.MathUtils.lerp(aggStartLat, aggLat28, 0.45), THREE.MathUtils.lerp(aggMidY, endY, 0.85)), halfWidth: aggHW, bankDeg: 0, hasCurb: true, hasWall: false },
+      { pos: makeBranchPoint(branchSpan, aggStartLat, endY), halfWidth: aggHW, bankDeg: 0, hasCurb: false, hasWall: false },
     ];
 
     // Section 3: Wide merge deck tapering smoothly to single exit straight + unified Checkpoint

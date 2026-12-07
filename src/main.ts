@@ -1634,7 +1634,8 @@ class GameApp {
         this.endlessManager.syncAroundDistance(cp.sTotal);
         this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
         if (this.endlessCpCount > 0 && this.endlessLastCpSpeed > 1) {
-          this.physics.velocity.copy(cp.tangent).multiplyScalar(this.endlessLastCpSpeed);
+          const safeRespawnSpeed = Math.min(this.endlessLastCpSpeed * 0.7, 46);
+          this.physics.velocity.copy(cp.tangent).multiplyScalar(safeRespawnSpeed);
         }
         const prog = this.endlessManager.getProgressAtPosition(cp.pos);
         this.endlessActiveChunkIdx = prog.chunkIdx;
