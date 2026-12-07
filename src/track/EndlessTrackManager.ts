@@ -48,6 +48,7 @@ export interface TemplateMeta {
   category: TemplateRhythmCategory;
   minChunk: number;
   cooldown: number;
+  baseWeight: number;
   modifierCompatible: boolean;
 }
 
@@ -58,6 +59,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 0,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: true,
   },
   rollercoaster: {
@@ -66,6 +68,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: false,
   },
   high_bank_sweeper: {
@@ -74,6 +77,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: true,
   },
   banked_bowl: {
@@ -82,6 +86,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: true,
   },
   neon_tunnel: {
@@ -90,6 +95,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: false,
   },
   glass_dome: {
@@ -98,6 +104,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: false,
   },
   corkscrew_dive: {
@@ -106,6 +113,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'fast_flow',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: true,
   },
   s_chicane: {
@@ -114,6 +122,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'tech_turn',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: true,
   },
   curb_hairpin: {
@@ -122,22 +131,25 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'tech_turn',
     minChunk: 1,
     cooldown: 3,
+    baseWeight: 1.0,
     modifierCompatible: false,
   },
   split_route: {
     entrySpeed: 'mid',
     exitSpeed: 'high',
     category: 'spectacle',
-    minChunk: 2,
-    cooldown: 4,
+    minChunk: 3,
+    cooldown: 6,
+    baseWeight: 0.55,
     modifierCompatible: false,
   },
   big_jump: {
     entrySpeed: 'high',
     exitSpeed: 'mid',
     category: 'spectacle',
-    minChunk: 3,
-    cooldown: 4,
+    minChunk: 2,
+    cooldown: 3,
+    baseWeight: 1.6,
     modifierCompatible: false,
   },
   helix_loop: {
@@ -145,7 +157,8 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     exitSpeed: 'mid',
     category: 'spectacle',
     minChunk: 3,
-    cooldown: 4,
+    cooldown: 7,
+    baseWeight: 0.45,
     modifierCompatible: false,
   },
   sky_ridge: {
@@ -154,6 +167,7 @@ export const TEMPLATE_META: Record<EndlessTemplateKind, TemplateMeta> = {
     category: 'spectacle',
     minChunk: 4,
     cooldown: 4,
+    baseWeight: 1.0,
     modifierCompatible: false,
   },
 };
@@ -1065,24 +1079,16 @@ export class EndlessTrackManager {
       return true;
     });
 
-    let candidates = cooledDown.length > 0 ? cooledDown : unlocked;
+    const candidates = cooledDown.length > 0 ? cooledDown : unlocked;
 
-    // 2. Speed-matching hard guard: never follow a low-speed exit directly with big_jump or helix_loop
-    if (prevExitSpeed === 'low') {
-      const safeAfterLow = candidates.filter((tpl) => tpl !== 'big_jump' && tpl !== 'helix_loop');
-      if (safeAfterLow.length > 0) {
-        candidates = safeAfterLow;
-      }
-    }
-
-    // 3. Wave rhythm target: 2 fast_flow -> 1 tech_turn -> 1 spectacle
+    // 2. Wave rhythm target: 2 fast_flow -> 1 tech_turn -> 1 spectacle
     const rhythmPhase = (chunkIdx - 1) % 4;
     const targetCategory: TemplateRhythmCategory =
       rhythmPhase < 2 ? 'fast_flow' : rhythmPhase === 2 ? 'tech_turn' : 'spectacle';
 
     const weights = candidates.map((tpl) => {
       const meta = TEMPLATE_META[tpl];
-      let w = 1.0;
+      let w = meta.baseWeight;
 
       // Rhythm wave preference
       if (meta.category === targetCategory) {
@@ -2299,6 +2305,10 @@ export class EndlessTrackManager {
     exitCur.step(24, splitYaw, endY, endHW, 0, false, true);
     exitCur.addLeadOut(endHW, endY);
 
+    // Deterministic 50/50 single-branch CP placement (visible from the fork mouth via gantry & radar)
+    const cpOnSafeBranch = this.rng() < 0.5;
+    const branchCp: CheckpointMarkerSpec[] = [{ t: 0.42, index: chunkIdx + 1 }];
+
     return {
       sections: [
         {
@@ -2310,21 +2320,21 @@ export class EndlessTrackManager {
         {
           nodes: safeNodes,
           boostRanges: [],
-          checkpointTs: [],
+          checkpointTs: cpOnSafeBranch ? branchCp : [],
           isSplitBranch: true,
           suppressJumpGapAfter: true,
         },
         {
           nodes: aggNodes,
           boostRanges: [[0.66, 0.84]],
-          checkpointTs: [],
+          checkpointTs: cpOnSafeBranch ? [] : branchCp,
           isSplitBranch: true,
           suppressJumpGapAfter: true,
         },
         {
           nodes: exitCur.nodes,
           boostRanges: [],
-          checkpointTs: [{ t: 0.74, index: chunkIdx + 1 }],
+          checkpointTs: [],
         },
       ],
       endPos: exitCur.getPos(),

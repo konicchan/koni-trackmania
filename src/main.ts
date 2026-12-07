@@ -144,7 +144,12 @@ class GameApp {
   private endlessRemainingMs = ENDLESS_DIFFICULTY_PRESETS[DEFAULT_ENDLESS_DIFFICULTY].initialTimeMs;
   private endlessMaxDistance = 0;
   private endlessCpCount = 0;
+  private endlessNextCpIdx = 1;
+  private endlessRespawnCpIdx = 0;
   private endlessLastCpSpeed = 0;
+  private readonly endlessPrevPos = new THREE.Vector3();
+  private endlessHasPrevPos = false;
+  private readonly cpPrevRelVec = new THREE.Vector3();
   private endlessActiveChunkIdx = 0;
   private endlessLastBiomeIdx = 0;
   private endlessBestDistance: number | null = null;
@@ -1609,7 +1614,10 @@ class GameApp {
     this.endlessRemainingMs = this.endlessPreset.initialTimeMs;
     this.endlessMaxDistance = 0;
     this.endlessCpCount = 0;
+    this.endlessNextCpIdx = 1;
+    this.endlessRespawnCpIdx = 0;
     this.endlessLastCpSpeed = 0;
+    this.endlessHasPrevPos = false;
     this.endlessActiveChunkIdx = 0;
     this.endlessLastBiomeIdx = 0;
     this.endlessLastFinishIsNewBest = false;
@@ -1629,16 +1637,17 @@ class GameApp {
   public resetToCheckpoint(): void {
     if (this.controlsLocked || this.finished) return;
     if (this.isEndlessMode && this.endlessManager) {
-      const cp = this.endlessManager.getCheckpoint(this.endlessCpCount);
+      const cp = this.endlessManager.getCheckpoint(this.endlessRespawnCpIdx);
       if (cp) {
         this.endlessManager.syncAroundDistance(cp.sTotal);
         this.physics.resetToTransform(cp.pos, cp.tangent, cp.up);
-        if (this.endlessCpCount > 0 && this.endlessLastCpSpeed > 1) {
+        if (this.endlessRespawnCpIdx > 0 && this.endlessLastCpSpeed > 1) {
           const safeRespawnSpeed = Math.min(this.endlessLastCpSpeed * 0.7, 46);
           this.physics.velocity.copy(cp.tangent).multiplyScalar(safeRespawnSpeed);
         }
         const prog = this.endlessManager.getProgressAtPosition(cp.pos);
         this.endlessActiveChunkIdx = prog.chunkIdx;
+        this.endlessHasPrevPos = false;
         this.effects.breakSkids();
         this.camController.snap();
       }
@@ -1672,7 +1681,7 @@ class GameApp {
       }
     }
 
-    const lastCp = manager.getCheckpoint(this.endlessCpCount);
+    const lastCp = manager.getCheckpoint(this.endlessRespawnCpIdx);
     const fallThreshold = lastCp ? Math.min(-25, lastCp.pos.y - 45) : -25;
     if (!this.finished && this.physics.position.y < fallThreshold) {
       this.resetToCheckpoint();
@@ -1692,18 +1701,30 @@ class GameApp {
     this.physics.setEndlessSpeedScale(diff.speedScale);
 
     if (!this.finished) {
-      const nextCpIdx = this.endlessCpCount + 1;
-      const nextCp = manager.getCheckpoint(nextCpIdx);
-      if (nextCp) {
+      // Scan upcoming 3 checkpoints [endlessNextCpIdx .. endlessNextCpIdx + 2] so missed split-branch CPs can be skipped cleanly
+      for (let k = this.endlessNextCpIdx; k <= this.endlessNextCpIdx + 2; k++) {
+        const nextCp = manager.getCheckpoint(k);
+        if (!nextCp) break;
+
         this.cpRelVec.subVectors(this.physics.position, nextCp.pos);
         const along = this.cpRelVec.dot(nextCp.tangent);
         const lateral = Math.abs(this.cpRelVec.dot(nextCp.right));
-        const vertical = Math.abs(this.cpRelVec.dot(nextCp.up));
+        const signedVertical = this.cpRelVec.dot(nextCp.up);
 
-        if (Math.abs(along) < 7.0 && lateral < nextCp.halfWidth + 5.0 && vertical < 11.0) {
+        let crossedPlane = false;
+        if (this.endlessHasPrevPos) {
+          this.cpPrevRelVec.subVectors(this.endlessPrevPos, nextCp.pos);
+          const prevAlong = this.cpPrevRelVec.dot(nextCp.tangent);
+          crossedPlane = prevAlong < 0 && along >= 0 && Math.abs(along - prevAlong) < 18.0;
+        }
+
+        // High-altitude flyover allowed (signedVertical > -4.0, no upper cap) with strict road-width lateral check
+        if ((Math.abs(along) < 9.0 || crossedPlane) && lateral <= nextCp.halfWidth + 2.5 && signedVertical > -4.0) {
           const preset = this.endlessPreset;
-          this.endlessCpCount = nextCpIdx;
-          this.activeCpIndex = nextCpIdx;
+          this.endlessCpCount += 1;
+          this.endlessRespawnCpIdx = k;
+          this.endlessNextCpIdx = k + 1;
+          this.activeCpIndex = this.endlessCpCount;
           const fwdSpeed = this.physics.velocity.dot(nextCp.tangent);
           this.endlessLastCpSpeed = THREE.MathUtils.clamp(fwdSpeed, 0, 95);
           this.endlessRemainingMs = Math.min(preset.maxTimeMs, this.endlessRemainingMs + preset.cpBonusMs);
@@ -1712,12 +1733,16 @@ class GameApp {
           } else {
             this.endlessLastWarnSec = Math.ceil(this.endlessRemainingMs / 1000);
           }
-          manager.flashCheckpoint(nextCpIdx);
+          manager.flashCheckpoint(k);
           this.hud.showEndlessTimeBonus(preset.cpBonusMs / 1000, this.endlessCpCount);
           this.sound.playCheckpoint(true);
+          break;
         }
       }
     }
+
+    this.endlessPrevPos.copy(this.physics.position);
+    this.endlessHasPrevPos = true;
   }
 
   private handleEndlessTimeUp(): void {
@@ -2139,7 +2164,7 @@ class GameApp {
       const accentHex = `#${this.endlessAccentA.getHexString()}`;
       const radarTrailS = focalDist > 0 ? focalDist + this.endlessStartOffsetS : 0;
       this.minimap.setEndlessData(
-        this.endlessManager.getMinimapSnapshot(this.endlessCpCount),
+        this.endlessManager.getMinimapSnapshot(this.endlessNextCpIdx - 1),
         accentHex,
         radarTrailS
       );
